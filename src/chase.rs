@@ -329,15 +329,29 @@ impl ChaseController {
         let steer_min = (cfg.chassis.chase_steer_min as f32).clamp(0.0, steer_max);
 
         let omega = if self.steering_active {
-            let raw = cfg.chassis.chase_steer_kp * obs.ex_hat - cfg.chassis.chase_steer_kd * obs.vx_hat;
-            let clamped = raw.clamp(-steer_max, steer_max);
-            let mag = clamped.abs().max(steer_min);
-            let sign = if clamped != 0.0 {
-                clamped.signum()
+            // 前瞻 120ms 的预测横向偏差：若当前角速度已经把球带回中心死区或越过中线，
+            // 立即撤掉转向力矩靠角动量自然滑停到中心，绝不在中线附近施加反向猛转。
+            let ex_pred = obs.ex_hat + obs.vx_hat * 0.12;
+            let will_reach_center = ex_pred.abs() <= exit_px
+                || (obs.ex_hat != 0.0 && ex_pred != 0.0 && obs.ex_hat.signum() != ex_pred.signum());
+            if will_reach_center {
+                self.steering_active = false;
+                0.0
             } else {
-                obs.ex_hat.signum()
-            };
-            sign * mag * (polarity as f32)
+                // 距离自适应阻尼：球越近（dz 越小），像素角灵敏度越高，按 sqrt(z/0.35) 平滑降增益防近距甩过头。
+                let prox_atten = (obs.z_hat / 0.35).clamp(0.35, 1.0).sqrt();
+                let raw = (cfg.chassis.chase_steer_kp * obs.ex_hat
+                    - cfg.chassis.chase_steer_kd * obs.vx_hat)
+                    * prox_atten;
+                let clamped = raw.clamp(-steer_max, steer_max);
+                let mag = clamped.abs().max(steer_min);
+                let sign = if clamped != 0.0 {
+                    clamped.signum()
+                } else {
+                    obs.ex_hat.signum()
+                };
+                sign * mag * (polarity as f32)
+            }
         } else {
             0.0
         };
@@ -646,5 +660,64 @@ mod tests {
         let (p, _, suppressed3) = f.update(0.2, 0.055, 0.55, 0.12, 0.12, 1.2);
         assert!(!suppressed3);
         assert!((p - 0.2).abs() < 0.15);
+    }
+
+    #[test]
+    fn board_akars_toml_passes_closed_loop_physics_sim() {
+        let cfg: Config =
+            toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        for y0 in [0.0_f32, 0.15, -0.15, 0.25, -0.25] {
+            let mut ctrl = ChaseController::new();
+            let mut sim = CarSim {
+                speed_scale: cfg.motor.speed_scale,
+                min_speed: cfg.motor.min_speed,
+                ..CarSim::new(1.00, y0, 1.0, 10.5)
+            };
+            let mut delay_q: Vec<(f32, i32)> = Vec::new();
+            let dt = 0.055_f32;
+            let mut engaged = false;
+            let mut final_time = 0.0;
+
+            for frame in 0..180u64 {
+                final_time = frame as f32 * dt;
+                let (area_now, cx_now) = sim.sense(cfg.chassis.chase_dist_scale, frame, true);
+                delay_q.push((area_now, cx_now));
+                if delay_q.len() < 2 {
+                    continue;
+                }
+                let (area_meas, cx_meas) = delay_q.remove(0);
+                let obs = ctrl.observe(area_meas, cx_meas, 640, dt, &cfg);
+                let band = cfg.grab.grab_area * cfg.grab.grab_hysteresis_frac;
+                if engaged {
+                    if obs.area_ema < cfg.grab.grab_area - band {
+                        engaged = false;
+                    }
+                } else if obs.area_ema >= cfg.grab.grab_area {
+                    engaged = true;
+                }
+                let cmd = ctrl.step(&obs, 640, engaged, 1, &cfg);
+                for _ in 0..5 {
+                    sim.step_physics(cmd.left_cmd, cmd.right_cmd, cmd.hard_stop, dt / 5.0);
+                }
+                if engaged && sim.v.abs() < 0.015 && frame > 20 {
+                    break;
+                }
+            }
+            let final_area = (cfg.chassis.chase_dist_scale / sim.z.max(0.03)).powi(2);
+            assert!(
+                (0.095..=0.124).contains(&sim.z),
+                "实车 akars.toml (y0={y0}) 应稳停在抓球窗口内: z={:.3}m y={:.3}m area={:.3} t={:.2}s",
+                sim.z,
+                sim.y_lat,
+                final_area,
+                final_time
+            );
+            assert!(
+                sim.y_lat.abs() < 0.025,
+                "实车 akars.toml (y0={y0}) 应无超调居中（|y|<2.5cm）: y={:.3}m t={:.2}s",
+                sim.y_lat,
+                final_time
+            );
+        }
     }
 }
