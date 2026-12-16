@@ -133,6 +133,11 @@ pub struct BucketResult {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// 连通域实心度（填充率 `area / (w*h)`，0~1）。
+    pub fill_ratio: f32,
+    /// 命中区域像素的均值 `(R, G, B)` 与 `(H, S, V)`（黑匣子 X 射线诊断用）。
+    pub mean_rgb: (u8, u8, u8),
+    pub mean_hsv: (i32, i32, i32),
 }
 
 /// 色度网格的布局：告诉检测器该去哪里读 U/V、每个采样点覆盖多大的亮度块。
@@ -209,22 +214,130 @@ pub fn detect_bucket(
         layout.ch,
         layout.min_area_chroma(min_area_fullres),
     );
-    let best = boxes.iter().max_by_key(|b| b.area)?;
+    let sample_count = layout.sample_count().max(1) as f32;
+    // 结合 31×28cm 塑料桶的外形与实心度挑出最佳候选：跳过细长围挡条或低填充率散碎反光。
+    let best = boxes
+        .iter()
+        .filter(|b| {
+            let area_ratio = b.area as f32 / sample_count;
+            bucket_shape_valid(b, area_ratio)
+        })
+        .max_by_key(|b| b.area)?;
 
     // 色度网格坐标 → 全分辨率坐标（横向恒定 ×2；纵向 I420 是 ×2、I422 是 ×1）。
     let x = best.x * layout.sx;
     let y = best.y * layout.sy;
     let w = best.w * layout.sx;
     let h = best.h * layout.sy;
+    let area_ratio = best.area as f32 / sample_count;
+    let fill_ratio = best.area as f32 / ((best.w * best.h).max(1) as f32);
+    let (mean_rgb, mean_hsv) = sample_box_color(frame, width as usize, &layout, &mask, best);
     Some(BucketResult {
-        area_ratio: best.area as f32 / layout.sample_count() as f32,
+        area_ratio,
         cx: x + w / 2,
         cy: y + h / 2,
         x,
         y,
         w,
         h,
+        fill_ratio,
+        mean_rgb,
+        mean_hsv,
     })
+}
+
+/// 31×28cm 实心正红塑料桶的几何外形校验：
+/// - 实心度（填充率 `area / (w*h)`）≥ 0.48：过滤散碎围挡图案、反光边缘和噪点；
+/// - 宽高比按远近分两档：远处（`area < 0.45`，桶完整在画面内，31×28 比值约 0.9~1.6）要求
+///   `w/h ∈ [0.45, 2.50]`；近处（`area ≥ 0.45`，桶贴近时上下边可能局部出画）放宽至 `[0.40, 3.00]`，
+///   既能保住近距锁定，又挡掉贯穿整幅画面的地板横条（如 640×80 比值 8.0）。
+fn bucket_shape_valid(b: &BucketBox, area_ratio: f32) -> bool {
+    let bbox_area = (b.w * b.h).max(1) as f32;
+    let fill = b.area as f32 / bbox_area;
+    if fill < 0.48 {
+        return false;
+    }
+    let aspect = b.w.max(1) as f32 / b.h.max(1) as f32;
+    if area_ratio >= 0.45 {
+        (0.40..=3.00).contains(&aspect)
+    } else {
+        (0.45..=2.50).contains(&aspect)
+    }
+}
+
+/// 统计命中连通域内像素的均值 `(R,G,B)` 与 `(H,S,V)`，供黑匣子 X 射线定位误检源。
+fn sample_box_color(
+    frame: &[u8],
+    width: usize,
+    layout: &ChromaLayout,
+    mask: &[u8],
+    b: &BucketBox,
+) -> ((u8, u8, u8), (i32, i32, i32)) {
+    let cw = layout.cw as usize;
+    let x0 = b.x.max(0) as usize;
+    let y0 = b.y.max(0) as usize;
+    let x1 = (b.x + b.w).min(layout.cw).max(0) as usize;
+    let y1 = (b.y + b.h).min(layout.ch).max(0) as usize;
+    let (mut sr, mut sg, mut sb, mut sh, mut ss, mut sv, mut n) =
+        (0u64, 0u64, 0u64, 0i64, 0i64, 0i64, 0u64);
+    for cy in y0..y1 {
+        for cx in x0..x1 {
+            if mask[cy * cw + cx] == 0 {
+                continue;
+            }
+            let (h, s, v) = sample_hsv(frame, width, layout, cx, cy);
+            let (r, g, bl) = hsv_to_approx_rgb(h, s, v);
+            sr += r as u64;
+            sg += g as u64;
+            sb += bl as u64;
+            sh += h as i64;
+            ss += s as i64;
+            sv += v as i64;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return ((0, 0, 0), (0, 0, 0));
+    }
+    (
+        (
+            (sr / n).min(255) as u8,
+            (sg / n).min(255) as u8,
+            (sb / n).min(255) as u8,
+        ),
+        ((sh / n as i64) as i32, (ss / n as i64) as i32, (sv / n as i64) as i32),
+    )
+}
+
+fn hsv_to_approx_rgb(h: i32, s: i32, v: i32) -> (u8, u8, u8) {
+    if s <= 0 || v <= 0 {
+        let g = v.clamp(0, 255) as u8;
+        return (g, g, g);
+    }
+    let h = h.rem_euclid(360) as f32;
+    let s = (s as f32 / 255.0).clamp(0.0, 1.0);
+    let v = (v as f32).clamp(0.0, 255.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r1, g1, b1) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (
+        (r1 + m).round().clamp(0.0, 255.0) as u8,
+        (g1 + m).round().clamp(0.0, 255.0) as u8,
+        (b1 + m).round().clamp(0.0, 255.0) as u8,
+    )
 }
 
 /// 追桶阶段抽样写黑匣子日志的节流计数（每 8 帧记 1 行）。
@@ -331,7 +444,12 @@ fn build_color_mask(frame: &[u8], width: i32, layout: &ChromaLayout) -> Vec<u8> 
                 continue;
             }
             let (h, s, v) = sample_hsv(frame, w, layout, cx, cy);
-            if preset.matches(h, s, v) {
+            if preset.matches(h, s, v)
+                && rgb_passes_extra(
+                    config::get().bucket.bucket_color,
+                    hsv_to_approx_rgb(h, s, v),
+                )
+            {
                 mask[idx] = 1;
             }
         }
@@ -475,15 +593,16 @@ fn color_preset(color: config::BucketColor) -> ColorPreset {
             min_val: 50,
             guard: ChromaGuard::LowU(120),
         },
-        // 红色正好横跨 0/360 接缝:直窗口 [340,20] 会一个字都匹配不上,必须回绕。
+        // 正红塑料桶严格窗口：收窄至 H≥350 或 H≤12，S≥120，V≥65，
+        // 配合 rgb_passes_extra 的 (R-G≥50, R-B≥50, B-G≤28) 精准剔除紫红围挡（B>G）与橙/暖木地板。
         config::BucketColor::Red => ColorPreset {
             name: "red",
-            hue_min: 340,
-            hue_max: 20,
+            hue_min: 350,
+            hue_max: 12,
             wrap: true,
-            min_sat: 80,
-            min_val: 50,
-            guard: ChromaGuard::LowV(120),
+            min_sat: 120,
+            min_val: 65,
+            guard: ChromaGuard::LowV(134),
         },
         // 绿窗居中于 120:上界 160 把青(180)挡在外面,下界 80 与网球的黄绿(55~70)
         // 留出间隔 —— 手里夹着的那颗球不会被当成桶。
@@ -496,6 +615,19 @@ fn color_preset(color: config::BucketColor) -> ColorPreset {
             min_val: 50,
             guard: ChromaGuard::None,
         },
+    }
+}
+
+/// 颜色专用 RGB 二次判据（第一性原理防紫红/橙木误检）：
+/// - 目标为 `Red` 时，要求 R 通道显著压过 G 与 B（`R-G ≥ 50` 且 `R-B ≥ 50`），
+///   同时蓝通道不得显著高于绿通道（`B-G ≤ 28`），从而彻底挡掉紫红围挡（B 高于 G）与橙木色（G 偏高）。
+fn rgb_passes_extra(color: config::BucketColor, rgb: (u8, u8, u8)) -> bool {
+    match color {
+        config::BucketColor::Red => {
+            let (r, g, b) = (rgb.0 as i32, rgb.1 as i32, rgb.2 as i32);
+            r - g >= 50 && r - b >= 50 && (b - g) <= 28
+        }
+        config::BucketColor::Blue | config::BucketColor::Green => true,
     }
 }
 
@@ -919,8 +1051,21 @@ impl BucketTrack {
                                 );
                             }
                             crate::robot::blackbox_log(&format!(
-                                "[bucket] confirmed area={:.3} cx={} -> approach",
-                                r.area_ratio, r.cx
+                                "[bucket] confirmed area={:.3} cx={} cy={} bbox=({},{},{},{}) fill={:.2} rgb=({},{},{}) hsv=({},{},{}) -> approach",
+                                r.area_ratio,
+                                r.cx,
+                                r.cy,
+                                r.x,
+                                r.y,
+                                r.w,
+                                r.h,
+                                r.fill_ratio,
+                                r.mean_rgb.0,
+                                r.mean_rgb.1,
+                                r.mean_rgb.2,
+                                r.mean_hsv.0,
+                                r.mean_hsv.1,
+                                r.mean_hsv.2,
                             ));
                         } else if bucket_log() {
                             eprintln!(
@@ -996,8 +1141,19 @@ impl BucketTrack {
                                 );
                             }
                             crate::robot::blackbox_log(&format!(
-                                "[bucket] deposit trigger area={:.3} cx={} -> brake {}ms",
-                                r.area_ratio, r.cx, cfg.brake_ms
+                                "[bucket] deposit trigger area={:.3} cx={} cy={} bbox=({},{},{},{}) fill={:.2} rgb=({},{},{}) -> brake {}ms",
+                                r.area_ratio,
+                                r.cx,
+                                r.cy,
+                                r.x,
+                                r.y,
+                                r.w,
+                                r.h,
+                                r.fill_ratio,
+                                r.mean_rgb.0,
+                                r.mean_rgb.1,
+                                r.mean_rgb.2,
+                                cfg.brake_ms,
                             ));
                         } else {
                             let (l, rr) = bucket_approach_command(
@@ -1009,12 +1165,24 @@ impl BucketTrack {
                             motor.drive(l, rr);
                             if bucket_should_blackbox_log() {
                                 crate::robot::blackbox_log(&format!(
-                                    "[bucket] approach area={:.3} cx={} off={} L={} R={}",
+                                    "[bucket] approach area={:.3} cx={} cy={} off={} bbox=({},{},{},{}) fill={:.2} rgb=({},{},{}) hsv=({},{},{}) L={} R={}",
                                     r.area_ratio,
                                     r.cx,
+                                    r.cy,
                                     r.cx - width / 2,
+                                    r.x,
+                                    r.y,
+                                    r.w,
+                                    r.h,
+                                    r.fill_ratio,
+                                    r.mean_rgb.0,
+                                    r.mean_rgb.1,
+                                    r.mean_rgb.2,
+                                    r.mean_hsv.0,
+                                    r.mean_hsv.1,
+                                    r.mean_hsv.2,
                                     l,
-                                    rr
+                                    rr,
                                 ));
                             }
                             if bucket_log() {
@@ -1141,17 +1309,102 @@ mod tests {
         }
     }
 
-    /// 红窗横跨 0/360 接缝，必须写成回绕形式:直窗口 `[340,20]` 会一个字都匹配不上。
+    /// 红窗横跨 0/360 接缝，严格收窄为正红 [350..360] ∪ [0..12]（排除紫红 330~345 与橙木 15~30）。
     #[test]
     fn red_window_wraps_across_the_hue_seam() {
         let red = color_preset(config::BucketColor::Red);
         assert!(red.wrap);
-        for h in [340, 350, 359, 0, 10, 20] {
-            assert!(red.matches(h, 255, 255), "红窗该收下 H={h}");
+        for h in [350, 355, 359, 0, 6, 12] {
+            assert!(red.matches(h, 255, 255), "正红窗该收下 H={h}");
         }
-        for h in [30, 60, 120, 200, 240, 300, 330] {
-            assert!(!red.matches(h, 255, 255), "红窗不该收 H={h}");
+        for h in [15, 25, 30, 60, 120, 200, 240, 300, 330, 345] {
+            assert!(!red.matches(h, 255, 255), "正红窗不该收非正红 H={h}");
         }
+        assert!(!red.matches(0, 100, 255), "低饱和度暖灰反光不该收");
+        assert!(!red.matches(0, 255, 50), "过暗阴影不该收");
+    }
+
+    /// RGB 真红二次判据：保留正红塑料桶，精准剔除紫红图案围挡（B>G）、橙红/暖木地板与灰地板。
+    #[test]
+    fn true_red_rgb_filter_rejects_purple_red_barrier_and_wood_floor() {
+        for rgb in [(220, 30, 30), (160, 20, 20), (230, 55, 45), (120, 15, 18)] {
+            let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
+            assert!(
+                color_preset(config::BucketColor::Red).matches(h, s, v)
+                    && rgb_passes_extra(config::BucketColor::Red, rgb),
+                "正红塑料桶 {rgb:?} (H={h},S={s},V={v}) 必须通过"
+            );
+        }
+        // 紫红围挡（B 显著大于 G）、暖木地板/橙色、灰地板、网球全部拒绝。
+        for (label, rgb) in [
+            ("紫红围挡1", (185, 40, 105)),
+            ("紫红围挡2", (170, 35, 85)),
+            ("品红围挡", (200, 45, 145)),
+            ("暖木地板", (180, 120, 70)),
+            ("橙红杂物", (225, 110, 40)),
+            ("灰地板", (150, 145, 140)),
+            ("网球", (210, 190, 40)),
+        ] {
+            let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
+            let pass = color_preset(config::BucketColor::Red).matches(h, s, v)
+                && rgb_passes_extra(config::BucketColor::Red, rgb);
+            assert!(!pass, "{label} {rgb:?} (H={h},S={s},V={v}) 不应被判成正红桶");
+        }
+    }
+
+    /// 31×28cm 塑料桶几何外形与实心度过滤：放行远近实心桶，拦截长条反光与空心散碎围挡。
+    #[test]
+    fn bucket_shape_filter_keeps_31x28_bucket_and_rejects_stripes_or_patterns() {
+        let far_bucket = BucketBox {
+            x: 80,
+            y: 100,
+            w: 80,
+            h: 72,
+            area: (80 * 72 * 3) / 4,
+        };
+        assert!(bucket_shape_valid(&far_bucket, 0.12), "远处 31x28 实心桶应通过");
+
+        let near_bucket = BucketBox {
+            x: 40,
+            y: 120,
+            w: 240,
+            h: 160,
+            area: (240 * 160 * 7) / 10,
+        };
+        assert!(bucket_shape_valid(&near_bucket, 0.55), "近处贴边实心桶应通过");
+
+        let wide_floor_stripe = BucketBox {
+            x: 0,
+            y: 140,
+            w: 320,
+            h: 50,
+            area: 320 * 50,
+        };
+        assert!(
+            !bucket_shape_valid(&wide_floor_stripe, 0.35),
+            "贯穿全宽的横条反光必须拒绝"
+        );
+
+        let tall_pole = BucketBox {
+            x: 150,
+            y: 20,
+            w: 16,
+            h: 180,
+            area: 16 * 180,
+        };
+        assert!(!bucket_shape_valid(&tall_pole, 0.08), "细长竖条必须拒绝");
+
+        let sparse_pattern = BucketBox {
+            x: 60,
+            y: 80,
+            w: 100,
+            h: 100,
+            area: 3000, // fill = 0.30 < 0.48
+        };
+        assert!(
+            !bucket_shape_valid(&sparse_pattern, 0.10),
+            "低实心度散碎图案必须拒绝"
+        );
     }
 
     /// 无论选哪个颜色，网球（黄绿 H≈55~70）都不许被判成桶 —— 否则追桶循环会把
