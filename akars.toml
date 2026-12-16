@@ -1,13 +1,10 @@
-# akars 混合闭环配置（第4次修改·选项B：纵向闭环平方根制动PD + 横向原厂三态直道锁定 + 原地转静摩擦自救）
+# akars 混合闭环配置（第6次修改·选项B：消除3mm静摩擦死锁 + 舵机4位补零时间T1000!与电压/发送诊断）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第4次修改·选项B）：
-# 1. 横向全面回归原厂实测极稳的三态直道锁定（lane_break_px=18, turn_pulse_speed_diff=10, Straight/Correcting/Settling），
-#    彻底解决“看到球总向一侧大转弯”问题；
-# 2. 纵向保留 α-β 状态观测器 + 恒减速度平方根制动 PD + 预测滑停点提前硬停 + dz>6mm 抗静摩擦缓爬，
-#    并将野值门限放宽为 max(0.18m, 0.35*z)，避免 1m 远处 YOLO 框抖动误杀；
-# 3. 针对实测地板静摩擦（直行 >14%、原地转 >21%）：原地转加连续卡死自动加力自救，搜索/后退/盲转全部高于静摩擦门槛；
-# 4. 黑匣子改为每 10 帧记录 + 每 30 帧/关键状态切换 sync_data()，兼顾 18 FPS 满帧率与断电 0 丢日志。
+# 本次修改要点（第6次修改）：
+# 1. 纵向抗静摩擦缓爬取消 dz>6mm 门槛，球前 3mm 也可立即破静摩擦进入抓球区，彻底消除 32 秒原地卡死；
+# 2. 机械臂 set_angle 严格按原厂 aka-capp 协议格式化为 4 位补零时间（T{time_ms:04}!），
+#    grab_move_time_ms 恢复原厂 1000ms 并配合 1150/1000/1150ms 到位稳定窗，同时黑匣子记录全部舵机 TX 与 PRV 电压探测。
 
 [chassis]
 reference_frame_width = 640.0
@@ -91,10 +88,10 @@ servo0_lift = 150.0
 servo1_lift = 95.0
 grab_verify = true
 grab_close_tolerance_deg = 15.0
-grab_move_time_ms = 650
-grab_settle_pre_close_ms = 700
-grab_settle_close_ms = 600
-grab_settle_lift_ms = 650
+grab_move_time_ms = 1000
+grab_settle_pre_close_ms = 1150
+grab_settle_close_ms = 1000
+grab_settle_lift_ms = 1150
 
 [motor]
 speed_scale = 60

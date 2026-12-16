@@ -524,7 +524,7 @@ mod tests {
         assert!((cfg.grab.grab_area_max - 0.46).abs() < 1e-3);
         assert_eq!(cfg.grab.grab_turn_speed, 30);
         assert_eq!(cfg.grab.grab_turn_ms, 240);
-        assert_eq!(cfg.arm.grab_move_time_ms, 650);
+        assert_eq!(cfg.arm.grab_move_time_ms, 1000);
         assert!((cfg.chassis.chase_v_max - 0.62).abs() < 1e-3);
         assert!((cfg.chassis.chase_brake_decel - 0.28).abs() < 1e-3);
         assert!((cfg.chassis.chase_brake_lag_s - 0.24).abs() < 1e-3);
