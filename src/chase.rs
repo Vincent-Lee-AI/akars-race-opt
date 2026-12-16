@@ -231,7 +231,8 @@ impl ChaseController {
             0.0
         };
 
-        // 预测当前动量滑停终点：若现有速度已经会滑入抓球点（留 5mm 余量），立刻收油硬停。
+        // 预测当前动量滑停终点：仅在具有明显滑行速度（v > 0.045 m/s）且动量会滑入抓球点时
+        // 才提前收油硬停；极低速贴近阶段绝不反复刹停卡死在静摩擦死区里。
         let v_pos = v.max(0.0);
         let stop_dist = v_pos * tau_lag + (v_pos * v_pos) / (2.0 * a_brake);
         let z_stop = obs.z_hat - stop_dist;
@@ -243,11 +244,11 @@ impl ChaseController {
             0.0
         } else {
             // 抗静摩擦缓爬：只要还没到抓球点（dz > 6mm）且车几乎没动，温和加力破除静摩擦；
-            // 一旦动起来（v > 4.5 cm/s）立刻快速衰减，绝不粘滑猛冲顶球。
+            // 一旦动起来（v > 3.5 cm/s）立刻快速衰减，绝不粘滑猛冲顶球。
             if dz > 0.006 && v < 0.025 && !obs.predicted {
-                self.stiction_ff = (self.stiction_ff + 1.0).min(24.0);
-            } else if v > 0.045 || dz <= 0.006 {
-                self.stiction_ff *= 0.50;
+                self.stiction_ff = (self.stiction_ff + 1.2).min(12.0);
+            } else if v > 0.035 || dz <= 0.006 {
+                self.stiction_ff *= 0.45;
                 if self.stiction_ff < 0.2 {
                     self.stiction_ff = 0.0;
                 }
@@ -413,7 +414,23 @@ mod tests {
             let (area_meas, cx_meas) = delay_q.remove(0);
 
             if drop_frames.contains(&frame) {
-                let _ = ctrl.predict_miss(dt, cfg);
+                if let Some(obs) = ctrl.predict_miss(dt, cfg) {
+                    if obs.z_hat < 0.24 {
+                        for _ in 0..5 {
+                            sim.step_physics(0, 0, true, dt / 5.0);
+                        }
+                    } else {
+                        let lon = ctrl.step_longitudinal(&obs, engaged, cfg);
+                        let (l, r, hs) = if lon.hard_stop {
+                            (0, 0, true)
+                        } else {
+                            (lon.forward_cmd, lon.forward_cmd, false)
+                        };
+                        for _ in 0..5 {
+                            sim.step_physics(l, r, hs, dt / 5.0);
+                        }
+                    }
+                }
                 continue;
             }
 

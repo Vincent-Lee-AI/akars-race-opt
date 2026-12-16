@@ -227,6 +227,14 @@ pub fn detect_bucket(
     })
 }
 
+/// 追桶阶段抽样写黑匣子日志的节流计数（每 8 帧记 1 行）。
+static BUCKET_BLACKBOX_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn bucket_should_blackbox_log() -> bool {
+    let n = BUCKET_BLACKBOX_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    n % 8 == 0
+}
+
 /// 诊断用：把画面里"有颜色"（够饱和、够亮）的采样点的 H/S/V 均值报出来。
 ///
 /// 用来对着真桶标定颜色：`detect_bucket` 判不出来时，这里能告诉你桶的实际色相
@@ -771,8 +779,12 @@ impl BucketTrack {
                     return BucketOutcome::Busy;
                 }
                 // 停稳 → 松爪，球落进桶里。
-                motor.standby();
+                motor.hard_stop();
                 arm.release();
+                crate::robot::blackbox_log(&format!(
+                    "[bucket] release -> wait {}ms (backoff_first={})",
+                    cfg.deposit_ms, cfg.backoff_before_home
+                ));
                 self.phase = BucketPhase::DepositRelease {
                     until: now + Duration::from_millis(cfg.deposit_ms),
                 };
@@ -937,7 +949,7 @@ impl BucketTrack {
                             self.phase = BucketPhase::Braking {
                                 until: now + Duration::from_millis(cfg.brake_ms),
                             };
-                            motor.brake();
+                            motor.hard_stop();
                             if bucket_log() {
                                 eprintln!(
                                     "[bucket] area={:.3} -> brake {}ms",
@@ -956,6 +968,16 @@ impl BucketTrack {
                                 turn_polarity(),
                             );
                             motor.drive(l, rr);
+                            if bucket_should_blackbox_log() {
+                                crate::robot::blackbox_log(&format!(
+                                    "[bucket] approach area={:.3} cx={} off={} L={} R={}",
+                                    r.area_ratio,
+                                    r.cx,
+                                    r.cx - width / 2,
+                                    l,
+                                    rr
+                                ));
+                            }
                             if bucket_log() {
                                 eprintln!(
                                     "[bucket] approach area={:.3} cx={} off={} L={} R={}",

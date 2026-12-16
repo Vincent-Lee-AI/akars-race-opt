@@ -13,6 +13,19 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+static BOOT_T0: OnceLock<Instant> = OnceLock::new();
+
+/// 返回自进程启动（首次调用起算）以来的毫秒数，供启动分段打点与黑匣子共享时间零点。
+pub fn boot_elapsed_ms() -> u128 {
+    BOOT_T0.get_or_init(Instant::now).elapsed().as_millis()
+}
+
+/// 输出启动阶段计时打点：仅写 stderr（串口可见），不触发额外的 ext4 sync_data 阻塞。
+pub fn boot_stage_log(stage: &str, detail: &str) {
+    let ms = boot_elapsed_ms();
+    eprintln!("[boot +{ms:5}ms] {stage}: {detail}");
+}
+
 /// 轻量黑匣子日志：设置 `AKARS_FILE_LOG=/root/last_run.log` 时，仅在关键状态切换或
 /// 抽样帧追加落盘并立即 `sync_data()` 刷入 ext4（StarryOS 默认无周期 writeback，
 /// 不 sync 直接断电会丢成 0 字节），方便无串口拔卡 100% 复盘。
@@ -29,8 +42,7 @@ fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
     if path.is_empty() {
         return;
     }
-    static BOOT_T0: OnceLock<Instant> = OnceLock::new();
-    let t_ms = BOOT_T0.get_or_init(Instant::now).elapsed().as_millis();
+    let t_ms = boot_elapsed_ms();
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -381,11 +393,22 @@ pub fn stop_requested() -> bool {
 }
 
 pub fn run_tennis_hunter(
+    camera: UsbCamera,
+    model: YoloModel,
+    motor: Motor,
+    arm: Arm,
+    config: RobotConfig,
+) {
+    run_tennis_hunter_with_boot_pulses(camera, model, motor, arm, config, None);
+}
+
+pub fn run_tennis_hunter_with_boot_pulses(
     mut camera: UsbCamera,
     mut model: YoloModel,
     mut motor: Motor,
     mut arm: Arm,
     config: RobotConfig,
+    pre_read_boot_pulses: Option<(Option<i32>, Option<i32>, Option<i32>)>,
 ) {
     let mut robot = RobotState::default();
     // 上一帧看到的居中偏差(像素)。预测刹车要用"两帧之间偏差缩了多少"当作一帧转动的
@@ -394,6 +417,8 @@ pub fn run_tennis_hunter(
     let mut total_time = Duration::ZERO;
     let mut frame_count = 0u64;
     let mut frame_idx = 0u64;
+    let mut first_ball_logged = false;
+    let cam_info = camera.info();
     let (model_w, model_h) = model.input_dimensions();
     let input_format = model.input_format();
     let input_len = input_format.buffer_len(model_w, model_h).unwrap_or(0);
@@ -403,12 +428,19 @@ pub fn run_tennis_hunter(
         return;
     }
     eprintln!("[tpu] model input format: {input_format:?}");
+    boot_stage_log(
+        "hunter_enter",
+        &format!(
+            "frame={}x{} model={}x{} fmt={:?}",
+            cam_info.width, cam_info.height, model_w, model_h, input_format
+        ),
+    );
     {
         let cfg = config::get();
         blackbox_log(&format!(
             "=== boot frame={}x{} model={}x{} fmt={:?} grab={:.2}/{:.2} vmax={:.2} decel={:.2} lag={:.2} kp_v={:.1} kff_v={:.1} kp_x={:.3} kd_x={:.3} scale={} min={} ===",
-            0,
-            0,
+            cam_info.width,
+            cam_info.height,
             model_w,
             model_h,
             input_format,
@@ -427,7 +459,30 @@ pub fn run_tennis_hunter(
     }
     let mut input_buffer = vec![0u8; input_len];
 
-    arm.grab_pos();
+    if let Some(boot_pulses) = pre_read_boot_pulses {
+        blackbox_log(&format!(
+            "[arm] boot_pos p0={:?} p1={:?} p2={:?} (pre-init)",
+            boot_pulses.0, boot_pulses.1, boot_pulses.2
+        ));
+    } else {
+        let t_arm = Instant::now();
+        arm.grab_pos();
+        let boot_pulses = arm.read_all_pulses();
+        boot_stage_log(
+            "arm_ready",
+            &format!(
+                "grab_pos+read_all_pulses p0={:?} p1={:?} p2={:?} ({:.1}ms)",
+                boot_pulses.0,
+                boot_pulses.1,
+                boot_pulses.2,
+                t_arm.elapsed().as_secs_f64() * 1000.0
+            ),
+        );
+        blackbox_log(&format!(
+            "[arm] boot_pos p0={:?} p1={:?} p2={:?}",
+            boot_pulses.0, boot_pulses.1, boot_pulses.2
+        ));
+    }
 
     // 一直跑到收到 SIGINT/SIGTERM 为止:调用方传入的帧数上限不再生效。
     while !stop_requested() {
@@ -511,6 +566,17 @@ pub fn run_tennis_hunter(
             }
         };
         let capture_us = capture_start.elapsed().as_micros() as i64;
+        if frame_idx == 1 {
+            boot_stage_log(
+                "first_frame",
+                &format!(
+                    "capture={:.1}ms {}x{}",
+                    capture_us as f32 / 1000.0,
+                    frame.width,
+                    frame.height
+                ),
+            );
+        }
 
         let preprocess_start = Instant::now();
         let preprocess_result = match input_format {
@@ -592,6 +658,41 @@ pub fn run_tennis_hunter(
         );
 
         let control_time = control_start.elapsed();
+        if frame_idx == 1 {
+            boot_stage_log(
+                "first_infer",
+                &format!(
+                    "pre={:.1}ms fwd={:.1}ms post={:.1}ms ctrl={:.1}ms dets={}",
+                    preprocess_us as f32 / 1000.0,
+                    timing.forward_us as f32 / 1000.0,
+                    timing.postprocess_us as f32 / 1000.0,
+                    control_time.as_secs_f64() * 1000.0,
+                    detections.len(),
+                ),
+            );
+            blackbox_log(&format!(
+                "[boot] first_frame_infer total_ms={} capture={:.1}ms pre={:.1}ms fwd={:.1}ms post={:.1}ms ctrl={:.1}ms dets={}",
+                boot_elapsed_ms(),
+                capture_us as f32 / 1000.0,
+                preprocess_us as f32 / 1000.0,
+                timing.forward_us as f32 / 1000.0,
+                timing.postprocess_us as f32 / 1000.0,
+                control_time.as_secs_f64() * 1000.0,
+                detections.len(),
+            ));
+        }
+        if !first_ball_logged && !detections.is_empty() {
+            first_ball_logged = true;
+            boot_stage_log(
+                "first_ball_seen",
+                &format!("frame={frame_idx} dets={}", detections.len()),
+            );
+            blackbox_log(&format!(
+                "[boot] first_ball_seen total_ms={} frame={frame_idx} dets={}",
+                boot_elapsed_ms(),
+                detections.len()
+            ));
+        }
         let frame_time = Duration::from_micros(
             capture_us.max(0) as u64
                 + preprocess_us.max(0) as u64
@@ -701,22 +802,26 @@ fn handle_detections(
         if robot.miss_count <= SHORT_MISS_HOLD_FRAMES && robot.chase.is_initialized() {
             if let Some(obs) = robot.chase.predict_miss(dt, &cfg) {
                 robot.gate.ema = obs.area_ema;
-                let lon = robot
-                    .chase
-                    .step_longitudinal(&obs, robot.gate.engaged, &cfg);
-                if lon.hard_stop {
+                // 近距（z < 0.24m）短漏检时立即硬停等球重现，绝不在球跟前盲冲顶球；
+                // 远处保持平滑直行，且两者都不清空 GrabGate / 观测器状态。
+                if obs.z_hat < 0.24 {
                     motor.hard_stop();
                 } else {
-                    motor.drive(lon.forward_cmd, lon.forward_cmd);
+                    let lon = robot
+                        .chase
+                        .step_longitudinal(&obs, robot.gate.engaged, &cfg);
+                    if lon.hard_stop {
+                        motor.hard_stop();
+                    } else {
+                        motor.drive(lon.forward_cmd, lon.forward_cmd);
+                    }
                 }
                 if robot.miss_count == 1 {
                     blackbox_log(&format!(
-                        "[miss] hold pred_z={:.3}m v={:.2} eng={} hs={} fwd={}",
+                        "[miss] hold pred_z={:.3}m v={:.2} near_stop={}",
                         obs.z_hat,
                         obs.closing_speed,
-                        robot.gate.engaged,
-                        lon.hard_stop,
-                        lon.forward_cmd,
+                        obs.z_hat < 0.20
                     ));
                 }
                 return None;
@@ -1380,9 +1485,12 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             // 而帧周期(~60ms,相机卡顿时更久)直接量化了脉冲长度 —— 同一条命令
             // 有时只转半截、有时一股脑转过去,落爪位置跟着漂。
             blind_turn_sequence(motor);
-            // arm.grab() 阻塞约 3.7s,结束时夹爪闭合、机械臂停在 LIFT 位。
-            // 返回值是抬臂后读回的夹爪角度:夹到球才会走向桶/放球,空合(含抬臂
-            // 途中掉球)则回追球重来。
+            let pre_pulses = arm.read_all_pulses();
+            blackbox_log(&format!(
+                "[arm] pre_grab p0={:?} p1={:?} p2={:?}",
+                pre_pulses.0, pre_pulses.1, pre_pulses.2
+            ));
+            // arm.grab() 阻塞执行抓取动作，结束时返回抬臂后读回的夹爪判定。
             let verdict = arm.grab();
             blackbox_log(&format!("[arm] grab verdict={verdict:?}"));
             // 上面两段都是阻塞的,`now` 已过期,收尾计时从当前重新起算。

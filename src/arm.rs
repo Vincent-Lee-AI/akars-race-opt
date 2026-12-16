@@ -89,25 +89,74 @@ impl Arm {
     /// 跑完整条抓取序列,并返回夹爪闭合后的判定(见 [`GrabVerdict`])。
     pub fn grab(&mut self) -> GrabVerdict {
         let a = config::get().arm;
+        crate::robot::blackbox_log(&format!(
+            "[arm] grab_begin s0={:.0} s1={:.0} open={:.0} close={:.0} t={}ms",
+            a.servo0_grab, a.servo1_grab, a.id2_angle_open, a.id2_angle_close, a.grab_move_time_ms
+        ));
         self.set_angle(0, a.servo0_grab, a.grab_move_time_ms);
         self.set_angle(1, a.servo1_grab, a.grab_move_time_ms);
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
         sleep_ms(a.grab_settle_pre_close_ms);
 
+        let mid = self.read_all_pulses();
+        crate::robot::blackbox_log(&format!(
+            "[arm] pre_close p0={:?} p1={:?} p2={:?}",
+            mid.0, mid.1, mid.2
+        ));
+
         self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
         sleep_ms(a.grab_settle_close_ms);
 
+        let closed = self.read_all_pulses();
+        crate::robot::blackbox_log(&format!(
+            "[arm] post_close p0={:?} p1={:?} p2={:?}",
+            closed.0, closed.1, closed.2
+        ));
+
         self.set_angle(0, a.servo0_lift, a.grab_move_time_ms);
         self.set_angle(1, a.servo1_lift, a.grab_move_time_ms);
+        // 抬臂同时保持闭爪力矩（与原厂 11 月 10 日二进制一致），防抬臂途中球松脱。
+        self.set_angle(2, a.id2_angle_close, a.grab_move_time_ms);
         sleep_ms(a.grab_settle_lift_ms);
 
         // 判定放在抬臂之后:夹爪闭合那一刻夹住不等于抬起来还在 —— 球在抬臂
         // 过程中滑落/被抖掉时,爪口会继续被夹到闭合角。闭合指令一直生效,
         // 掉球后舵机就会把爪彻底闭合,所以抬完再读才是"最终"的夹持状态。
-        self.claw_verdict()
+        let post = self.read_all_pulses();
+        crate::robot::blackbox_log(&format!(
+            "[arm] post_lift p0={:?} p1={:?} p2={:?}",
+            post.0, post.1, post.2
+        ));
+        let verdict = claw_verdict_from_pulse(post.2, &a);
+        match verdict {
+            GrabVerdict::Held { pulse } => eprintln!(
+                "[arm] claw blocked at {:.0}° (pulse {pulse}, close target {:.0}°) -> ball held",
+                pulse_to_angle(pulse, &a),
+                a.id2_angle_close
+            ),
+            GrabVerdict::Missed { pulse } => eprintln!(
+                "[arm] claw closed to {:.0}° (pulse {pulse}, close target {:.0}°) -> empty",
+                pulse_to_angle(pulse, &a),
+                a.id2_angle_close
+            ),
+            GrabVerdict::Unknown => {
+                eprintln!("[arm] claw position unreadable -> assuming a ball is held")
+            }
+        }
+        verdict
+    }
+
+    /// 读回全部三个舵机（0/1/2）当前脉宽，用于黑匣子定位舵机供电/动作异常。
+    pub fn read_all_pulses(&mut self) -> (Option<i32>, Option<i32>, Option<i32>) {
+        (
+            self.read_pulse(0),
+            self.read_pulse(1),
+            self.read_pulse(2),
+        )
     }
 
     /// 读回夹爪闭合角度并判定是否夹到球。读不到位置时退化到 `Unknown`。
+    #[allow(dead_code)]
     fn claw_verdict(&mut self) -> GrabVerdict {
         let a = config::get().arm;
         let verdict = claw_verdict_from_pulse(self.read_pulse(CLAW_SERVO_ID), &a);
