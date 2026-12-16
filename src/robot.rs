@@ -807,9 +807,12 @@ fn handle_detections(
                 if obs.z_hat < 0.24 {
                     motor.hard_stop();
                 } else {
-                    let lon = robot
-                        .chase
-                        .step_longitudinal(&obs, robot.gate.engaged, &cfg);
+                    let lon = robot.chase.step_longitudinal(
+                        &obs,
+                        robot.gate.engaged,
+                        matches!(robot.steer_phase, SteerPhase::Straight),
+                        &cfg,
+                    );
                     if lon.hard_stop {
                         motor.hard_stop();
                     } else {
@@ -916,10 +919,12 @@ fn handle_detections(
     }
 
     // 选项 B：纵向闭环（平方根制动 PD + 抗静摩擦缓爬） + 横向原厂三态直道锁定（含原地转静摩擦自救）。
+    // 原地转向纠偏期间（ph=1/2）禁止纵向静摩擦积分器累加，避免转完后突然前冲。
     robot.status = RobotStatus::ChaseTennis;
+    let allow_stiction_creep = matches!(robot.steer_phase, SteerPhase::Straight);
     let lon = robot
         .chase
-        .step_longitudinal(&obs, robot.gate.engaged, &cfg);
+        .step_longitudinal(&obs, robot.gate.engaged, allow_stiction_creep, &cfg);
     let (left_cmd, right_cmd, hard_stop) = servo_step_with_lon(
         offset,
         prev_offset,
@@ -1489,6 +1494,11 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             blackbox_log(&format!(
                 "[arm] pre_grab p0={:?} p1={:?} p2={:?}",
                 pre_pulses.0, pre_pulses.1, pre_pulses.2
+            ));
+            let pre_v = arm.probe_voltages();
+            blackbox_log(&format!(
+                "[arm] pre_grab_volt s0={:?} s1={:?} s2={:?}",
+                pre_v.0, pre_v.1, pre_v.2
             ));
             // arm.grab() 阻塞执行抓取动作，结束时返回抬臂后读回的夹爪判定。
             let verdict = arm.grab();

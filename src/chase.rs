@@ -209,10 +209,14 @@ impl ChaseController {
     }
 
     /// 计算纵向闭环前进指令：恒减速度平方根制动曲线 + 速度 PD + 预测滑停点提前硬停 + 抗静摩擦缓爬。
+    ///
+    /// `allow_stiction_creep` 在横向原地转（`turn != 0` 且 `bias = 0`）期间传 `false`，
+    /// 防止横向对正期间误把纵向静摩擦积分器顶满导致转完后突然前冲。
     pub fn step_longitudinal(
         &mut self,
         obs: &ChaseObservation,
         engaged: bool,
+        allow_stiction_creep: bool,
         cfg: &Config,
     ) -> LongitudinalCmd {
         let c_scale = cfg.chassis.chase_dist_scale.max(0.01);
@@ -231,7 +235,7 @@ impl ChaseController {
             0.0
         };
 
-        // 预测当前动量滑停终点：仅在具有明显滑行速度（v > 0.045 m/s）且动量会滑入抓球点时
+        // 预测当前动量滑停终点：仅在具有明显滑行速度（v > 0.025 m/s）且动量会滑入抓球点时
         // 才提前收油硬停；极低速贴近阶段绝不反复刹停卡死在静摩擦死区里。
         let v_pos = v.max(0.0);
         let stop_dist = v_pos * tau_lag + (v_pos * v_pos) / (2.0 * a_brake);
@@ -243,11 +247,14 @@ impl ChaseController {
             self.stiction_ff = 0.0;
             0.0
         } else {
-            // 抗静摩擦缓爬：只要还没到抓球点（dz > 6mm）且车几乎没动，温和加力破除静摩擦；
-            // 一旦动起来（v > 3.5 cm/s）立刻快速衰减，绝不粘滑猛冲顶球。
-            if dz > 0.006 && v < 0.025 && !obs.predicted {
-                self.stiction_ff = (self.stiction_ff + 1.2).min(12.0);
-            } else if v > 0.035 || dz <= 0.006 {
+            // 抗静摩擦缓爬：只要未处于横向原地转、还没到抓球点（dz > 0，哪怕只差 3mm）且车几乎没动，
+            // 温和加力破除地板静摩擦；近距（dz < 3cm）限幅在 15（~17.8% PWM），
+            // 既能破除 16~17% 高静摩擦死区，又绝不会在转完后猛冲顶球。
+            if !allow_stiction_creep {
+                self.stiction_ff = 0.0;
+            } else if v < 0.025 && !obs.predicted {
+                self.stiction_ff = (self.stiction_ff + 1.2).min(13.5);
+            } else if v > 0.035 {
                 self.stiction_ff *= 0.45;
                 if self.stiction_ff < 0.2 {
                     self.stiction_ff = 0.0;
@@ -256,7 +263,8 @@ impl ChaseController {
 
             let u_ff = cfg.chassis.chase_kff_v * v_ref;
             let u_pd = cfg.chassis.chase_kp_v * (v_ref - v);
-            (u_ff + u_pd + self.stiction_ff).clamp(0.0, u_fwd_max)
+            let u_cap = if dz < 0.03 { 15.0 } else { u_fwd_max };
+            (u_ff + u_pd + self.stiction_ff).clamp(0.0, u_cap)
         };
 
         let forward_cmd = u_fwd.round() as i32;
@@ -420,12 +428,12 @@ mod tests {
                             sim.step_physics(0, 0, true, dt / 5.0);
                         }
                     } else {
-                        let lon = ctrl.step_longitudinal(&obs, engaged, cfg);
-                        let (l, r, hs) = if lon.hard_stop {
-                            (0, 0, true)
-                        } else {
-                            (lon.forward_cmd, lon.forward_cmd, false)
-                        };
+                    let lon = ctrl.step_longitudinal(&obs, engaged, phase == 0, cfg);
+                    let (l, r, hs) = if lon.hard_stop {
+                        (0, 0, true)
+                    } else {
+                        (lon.forward_cmd, lon.forward_cmd, false)
+                    };
                         for _ in 0..5 {
                             sim.step_physics(l, r, hs, dt / 5.0);
                         }
@@ -450,7 +458,8 @@ mod tests {
                 engaged = true;
             }
 
-            let lon = ctrl.step_longitudinal(&obs, engaged, cfg);
+            let phase_allows_creep = phase == 0;
+            let lon = ctrl.step_longitudinal(&obs, engaged, phase_allows_creep, cfg);
             let offset = cx_use - 320;
             let centered = offset.abs() <= cfg.chassis.center_margin;
 
@@ -602,6 +611,21 @@ mod tests {
         // 0.65m 超大跳变应被拦截
         let (_, _, out2) = f.update(0.40, 0.055, 0.55, 0.12, 0.18, 0.35, 1.2);
         assert!(out2, "超大跳变仍应拦截");
+    }
+
+    #[test]
+    fn option_b_does_not_stall_3mm_before_grab_line() {
+        let cfg: Config =
+            toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        let (z, y, t) = run_option_b_sim(&cfg, 0.118, 0.0, 17.0, 21.5, &[], None);
+        assert!(
+            z <= 0.116,
+            "停在抓球线前 3mm 时也必须破静摩擦进入抓球区，不得死等: z={z:.3}m y={y:.3}m t={t:.2}s"
+        );
+        assert!(
+            t < 1.5,
+            "3mm 补走破静摩擦应在 1.5s 内完成，绝不能再卡 32 秒: t={t:.2}s"
+        );
     }
 
     #[test]
