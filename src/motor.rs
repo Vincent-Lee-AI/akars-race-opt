@@ -102,6 +102,13 @@ impl Motor {
         self.cmd_stop(1);
     }
 
+    /// 双保险硬停车：先发 CMD_STOP 清除 ESP32 锁存的速度环目标，再发 CMD_BRAKE 主动制动，
+    /// 兼顾不同固件对 0x11/0x12 的实现差异，彻底消除残余速度滑行。
+    pub fn hard_stop(&mut self) {
+        self.standby();
+        self.brake();
+    }
+
     pub fn drive(&mut self, left_speed: i32, right_speed: i32) {
         let left = to_pwm(map_deadzone(left_speed, self.min_speed), self.speed_scale);
         let right = to_pwm(map_deadzone(right_speed, self.min_speed), self.speed_scale);

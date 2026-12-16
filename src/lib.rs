@@ -1,6 +1,7 @@
 pub mod arm;
 pub mod bucket;
 pub mod camera;
+pub mod chase;
 pub mod config;
 pub mod detector;
 pub mod image_bridge;

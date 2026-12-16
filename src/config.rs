@@ -70,12 +70,34 @@ pub struct ChassisConfig {
     pub chase_far_area: f32,
     /// 中/近分级的面积阈值:小于此值用 MID 档。
     pub chase_mid_area: f32,
-    /// 远处接近速度。
+    /// 远处接近速度（闭环纵向上限参考）。
     pub chase_speed_far: i32,
     /// 中处接近速度。
     pub chase_speed_mid: i32,
-    /// 近处接近速度(实测能推得动整车的最低档以上)。
+    /// 近处接近速度（闭环起步前馈基准，高于静摩擦下限）。
     pub chase_speed_near: i32,
+    /// 纵向闭环最大巡航速度（米/秒）。
+    pub chase_v_max: f32,
+    /// 纵向闭环平方根制动减速度（米/秒²）。
+    pub chase_brake_decel: f32,
+    /// 纵向闭环底盘滑行滞后补偿时间（秒）。
+    pub chase_brake_lag_s: f32,
+    /// 纵向闭环速度前馈增益（cmd 单位 / (m/s)）。
+    pub chase_kff_v: f32,
+    /// 纵向闭环速度比例增益（cmd 单位 / (m/s)）。
+    pub chase_kp_v: f32,
+    /// 横向闭环比例增益（cmd 单位 / px，640 宽基准）。
+    pub chase_steer_kp: f32,
+    /// 横向闭环微分阻尼增益（cmd 单位 / (px/s)，640 宽基准）。
+    pub chase_steer_kd: f32,
+    /// 横向闭环最大转向差速幅值（cmd 单位）。
+    pub chase_steer_max: i32,
+    /// 横向闭环激活态最小转向差速下限（克服静摩擦，cmd 单位）。
+    pub chase_steer_min: i32,
+    /// 横向施密特退出死区（像素，640 宽基准）。
+    pub chase_steer_exit_px: i32,
+    /// 相机等效距离换算常数 `C = z * sqrt(area)`（米）。
+    pub chase_dist_scale: f32,
     /// 丢球后原地慢转搜索的速度。
     pub idle_speed: i32,
     /// 太近时的后退速度。
@@ -109,6 +131,17 @@ impl Default for ChassisConfig {
             chase_speed_far: CHASE_SPEED_FAR,
             chase_speed_mid: CHASE_SPEED_MID,
             chase_speed_near: CHASE_SPEED_NEAR,
+            chase_v_max: 0.65,
+            chase_brake_decel: 0.38,
+            chase_brake_lag_s: 0.20,
+            chase_kff_v: 95.0,
+            chase_kp_v: 75.0,
+            chase_steer_kp: 0.34,
+            chase_steer_kd: 0.095,
+            chase_steer_max: 30,
+            chase_steer_min: 12,
+            chase_steer_exit_px: 14,
+            chase_dist_scale: crate::chase::DEFAULT_DIST_SCALE_M,
             idle_speed: IDLE_SPEED,
             backward_speed: BACKWARD_SPEED,
             turn_reverse: false,
