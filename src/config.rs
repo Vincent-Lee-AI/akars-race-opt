@@ -474,6 +474,21 @@ pub fn load(path: &Path) -> Config {
 mod tests {
     use super::{BucketColor, BucketConfig, Config, GrabTurnDirection, get};
 
+    /// 仓库里的实车配置 `akars.toml` 必须能完整解析并命中关键参数，防止拼写或类型错误上板。
+    #[test]
+    fn board_akars_toml_parses_cleanly() {
+        let cfg: Config = toml::from_str(include_str!("../akars.toml"))
+            .expect("akars.toml 解析失败");
+        assert_eq!(cfg.bucket.bucket_color, BucketColor::Red);
+        assert!(cfg.bucket.chase_bucket);
+        assert_eq!(cfg.bucket.search_direction, super::BucketSearchDirection::Left);
+        assert!(cfg.bucket.backoff_before_home);
+        assert_eq!(cfg.grab.grab_turn_direction, GrabTurnDirection::Left);
+        assert!((cfg.arm.servo0_grab - 230.0).abs() < 1e-3);
+        assert!((cfg.arm.servo1_ready - 20.0).abs() < 1e-3);
+        assert_eq!(cfg.motor.speed_scale, 75);
+    }
+
     /// `search_direction` 和 `backoff_before_home` 能正常解析，缺省保持旧行为。
     #[test]
     fn bucket_search_direction_and_backoff_before_home_parse() {

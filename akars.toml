@@ -1,0 +1,95 @@
+# akars 提速与追红桶优化配置（基于原车标定 backups/sd_rootfs_files/root/akars.toml）
+# 板端路径：/root/akars.toml
+#
+# 本次修改要点（第1次修改）：
+# 1. 保留原车已验证稳定的 6 组舵机角度、grab_area=0.39、grab_turn_direction="left" 与 turn_reverse=false；
+# 2. 提速：motor.speed_scale 50→75（同步按比例缩短盲转/后退时长保持转角一致），提高远/中段追球与追桶速度；
+# 3. 抓取提速：grab_move_time_ms 1000→500，对应等待缩短为 600/550/600ms（抓取阶段约省 2.3s）；
+# 4. 修复找桶方向与干涉：search_direction="left"（抓完直接左转找左侧红桶），backoff_before_home=true（放球先倒车再收臂），
+#    area_deposit 0.90→0.72（留出安全距离防贴桶）。
+
+[chassis]
+reference_frame_width = 640.0
+center_margin = 35
+margin_proximity_gain = 0.0
+lane_break_px = 18
+turn_pulse_speed = 38
+turn_pulse_speed_diff = 12
+turn_pulse_gain_ms = 350.0
+turn_pulse_min_ms = 50
+turn_pulse_max_ms = 400
+correct_settle_ms = 60
+brake_travel_margin = 2.0
+proximity_damp_min = 0.35
+turn_inplace_area = 0.20
+chase_far_area = 0.030
+chase_mid_area = 0.12
+chase_speed_far = 60
+chase_speed_mid = 42
+chase_speed_near = 22
+idle_speed = 30
+backward_speed = 35
+turn_reverse = false
+
+[grab]
+grab_area = 0.39
+grab_area_max = 0.46
+grab_turn_count = 2
+grab_turn_speed = 35
+grab_turn_direction = "left"
+area_filter_alpha = 0.4
+grab_hysteresis_frac = 0.1
+grab_confirm_ms = 140
+lost_grace_frames = 8
+grab_backoff_ms = 140
+grab_turn_ms = 170
+grab_turn_gap_ms = 60
+grab_close_ms = 150
+grab_release_ms = 80
+grab_home_ms = 80
+
+[bucket]
+bucket_color = "red"
+chase_bucket = true
+search_direction = "left"
+backoff_before_home = true
+min_area_fullres = 1000
+confirm_frames = 2
+lost_frames = 10
+search_speed = 40
+approach_speed = 52
+brake_speed = 26
+area_brake = 0.45
+area_deposit = 0.72
+k_turn = 22.0
+max_bias = 10
+center_dead_zone = 15
+brake_ms = 150
+deposit_ms = 300
+deposit_backoff_ms = 550
+home_ms = 550
+
+[arm]
+id2_angle_open = 140.0
+id2_angle_close = 40.0
+angle_max = 270.0
+pulse_min = 500
+pulse_max = 2500
+servo0_ready = 150.0
+servo1_ready = 20.0
+servo0_grab = 230.0
+servo1_grab = 85.0
+servo0_lift = 150.0
+servo1_lift = 95.0
+grab_verify = true
+grab_close_tolerance_deg = 15.0
+grab_move_time_ms = 500
+grab_settle_pre_close_ms = 600
+grab_settle_close_ms = 550
+grab_settle_lift_ms = 600
+
+[motor]
+speed_scale = 75
+min_speed = 18
+ppr = 4680
+pwm_freq = 20000
