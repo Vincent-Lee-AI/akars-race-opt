@@ -1,49 +1,42 @@
-# akars 双轴闭环追球与追红桶配置（第3次修改，基于原车标定 backups/sd_rootfs_files/root/akars.toml）
+# akars 混合闭环配置（第4次修改·选项B：纵向闭环平方根制动PD + 横向原厂三态直道锁定 + 原地转静摩擦自救）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第3次修改：真闭环控制）：
-# 1. 追球升级为「α-β 状态观测器 + 纵向平方根制动 PD + 横向施密特死区 PD 微分阻尼」双轴闭环：
-#    - 1m 外全速巡航（0.65 m/s），按恒减速度曲线平滑减速，预测滑停点提前收油并用 STOP+BRAKE 双保险硬停；
-#    - 1~3 帧短漏检用观测器预测保持，不清空门控；单帧野值跳变自动新息抑制；
-#    - 消除 area=0.20 处的原地硬阶跃跳变，避免近距猛冲推球；
-# 2. 恢复原厂已验证稳定的抓球安全窗口：grab_area=0.39 / grab_area_max=0.46，盲转角动量按原厂 1:1 匹配；
-# 3. 保留原车 6 组舵机角度标定、左转找红桶（search_direction="left"）与放球先倒车再收臂（backoff_before_home=true）；
-# 4. 黑匣子日志（/root/last_run.log）写入即 sync_data() 落盘，断电不丢数据。
+# 本次修改要点（第4次修改·选项B）：
+# 1. 横向全面回归原厂实测极稳的三态直道锁定（lane_break_px=18, turn_pulse_speed_diff=10, Straight/Correcting/Settling），
+#    彻底解决“看到球总向一侧大转弯”问题；
+# 2. 纵向保留 α-β 状态观测器 + 恒减速度平方根制动 PD + 预测滑停点提前硬停 + dz>6mm 抗静摩擦缓爬，
+#    并将野值门限放宽为 max(0.18m, 0.35*z)，避免 1m 远处 YOLO 框抖动误杀；
+# 3. 针对实测地板静摩擦（直行 >14%、原地转 >21%）：原地转加连续卡死自动加力自救，搜索/后退/盲转全部高于静摩擦门槛；
+# 4. 黑匣子改为每 10 帧记录 + 每 30 帧/关键状态切换 sync_data()，兼顾 18 FPS 满帧率与断电 0 丢日志。
 
 [chassis]
 reference_frame_width = 640.0
 center_margin = 35
 margin_proximity_gain = 0.0
-lane_break_px = 30
-# 旧三态脉冲参数保留兼容（当前主控使用下方双轴 PD 参数）
-turn_pulse_speed = 26
+lane_break_px = 18
+turn_pulse_speed = 30
 turn_pulse_speed_diff = 10
-turn_pulse_gain_ms = 260.0
+turn_pulse_gain_ms = 320.0
 turn_pulse_min_ms = 50
-turn_pulse_max_ms = 300
+turn_pulse_max_ms = 360
 correct_settle_ms = 60
 brake_travel_margin = 2.0
 proximity_damp_min = 0.35
 turn_inplace_area = 0.20
 chase_far_area = 0.06
 chase_mid_area = 0.18
-chase_speed_far = 70
+chase_speed_far = 68
 chase_speed_mid = 36
 chase_speed_near = 24
-# ── 双轴闭环控制参数（α-β 观测器 + 平方根制动 PD + 微分阻尼转向）──
-chase_v_max = 0.65
-chase_brake_decel = 0.38
-chase_brake_lag_s = 0.20
+# ── 纵向闭环控制参数（α-β 观测器 + 平方根制动 PD + 抗静摩擦缓爬）──
+chase_v_max = 0.60
+chase_brake_decel = 0.28
+chase_brake_lag_s = 0.24
 chase_kff_v = 95.0
 chase_kp_v = 75.0
-chase_steer_kp = 0.42
-chase_steer_kd = 0.12
-chase_steer_max = 32
-chase_steer_min = 8
-chase_steer_exit_px = 18
 chase_dist_scale = 0.072
-idle_speed = 28
-backward_speed = 32
+idle_speed = 34
+backward_speed = 34
 turn_reverse = false
 
 [grab]
@@ -71,9 +64,9 @@ backoff_before_home = true
 min_area_fullres = 1000
 confirm_frames = 2
 lost_frames = 10
-search_speed = 38
+search_speed = 42
 approach_speed = 50
-brake_speed = 26
+brake_speed = 28
 area_brake = 0.45
 area_deposit = 0.72
 k_turn = 22.0
