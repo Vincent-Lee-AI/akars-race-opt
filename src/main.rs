@@ -2,12 +2,16 @@ use akars::arm::Arm;
 use akars::camera::UsbCamera;
 use akars::config::{self, DEFAULT_CONFIG_PATH};
 use akars::motor::{Motor, MotorConfig};
-use akars::robot::{RobotConfig, install_signal_handlers, run_tennis_hunter};
+use akars::robot::{
+    RobotConfig, boot_elapsed_ms, boot_stage_log, install_signal_handlers,
+    run_tennis_hunter_with_boot_pulses,
+};
 use akars::tpu::{InferenceConfig, open_model};
 use akars::web::{WebConfig, serve};
 use std::env;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Debug)]
 struct Cli {
@@ -131,6 +135,7 @@ impl Default for ArmTestCli {
 }
 
 fn main() {
+    let _ = boot_elapsed_ms();
     let command = match parse_cli(env::args().skip(1)) {
         Ok(command) => command,
         Err(message) => {
@@ -270,30 +275,16 @@ fn print_motortest_usage() {
 }
 
 fn run_hunt(cli: Cli) {
+    let t_cfg = Instant::now();
     config::init(config::load(&cli.config));
-    let camera = match UsbCamera::open(&cli.camera) {
-        Ok(camera) => {
-            let info = camera.info();
-            eprintln!(
-                "[camera] opened {}: {}x{} format={} connected={}",
-                cli.camera, info.width, info.height, info.format, info.connected
-            );
-            camera
-        }
-        Err(err) => {
-            eprintln!("[camera] failed to open {}: {err}", cli.camera);
-            std::process::exit(1);
-        }
-    };
-
-    let model = match open_model(&cli.model) {
-        Ok(model) => model,
-        Err(err) => {
-            eprintln!("[tpu] failed to open model {}: {err}", cli.model.display());
-            std::process::exit(1);
-        }
-    };
-    eprintln!("[dbg] model opened, opening motor {} ...", cli.motor);
+    boot_stage_log(
+        "config",
+        &format!(
+            "{} ({:.1}ms)",
+            cli.config.display(),
+            t_cfg.elapsed().as_secs_f64() * 1000.0
+        ),
+    );
 
     let motor_file = config::get().motor;
     let motor_config = MotorConfig {
@@ -303,23 +294,162 @@ fn run_hunt(cli: Cli) {
         ppr: motor_file.ppr,
         pwm_freq: motor_file.pwm_freq,
     };
-    let motor = match Motor::open(&motor_config) {
-        Ok(motor) => motor,
-        Err(err) => {
-            eprintln!("[motor] failed to open {}: {err}", cli.motor);
-            std::process::exit(1);
-        }
-    };
-    eprintln!("[dbg] motor opened, opening arm {} ...", cli.arm);
 
-    let arm = match Arm::open(&cli.arm, 115200) {
-        Ok(arm) => arm,
-        Err(err) => {
-            eprintln!("[arm] failed to open {}: {err}", cli.arm);
-            std::process::exit(1);
-        }
+    // 相机(含内核 2s VBUS 上电等待与 UVC 枚举)、TPU 模型加载、底盘电机握手、
+    // 机械臂开串口+归位+初始脉宽回读彼此访问独立硬件路径，并发启动以消除串行等待。
+    let init_wall_start = Instant::now();
+    let (
+        (camera_res, camera_ms),
+        (model_res, model_ms),
+        (motor_res, motor_ms),
+        (arm_res, arm_ms, boot_pulses),
+    ) = std::thread::scope(|s| {
+        let camera_handle = s.spawn(|| {
+            let t0 = Instant::now();
+            let res = UsbCamera::open(&cli.camera);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match &res {
+                Ok(camera) => {
+                    let info = camera.info();
+                    boot_stage_log(
+                        "camera_open",
+                        &format!(
+                            "{} {}x{} format={} connected={} ({:.1}ms)",
+                            cli.camera,
+                            info.width,
+                            info.height,
+                            info.format,
+                            info.connected,
+                            elapsed_ms
+                        ),
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[camera] failed to open {} ({elapsed_ms:.1}ms): {err}",
+                        cli.camera
+                    );
+                }
+            }
+            (res, elapsed_ms)
+        });
+
+        let model_handle = s.spawn(|| {
+            let t0 = Instant::now();
+            let res = open_model(&cli.model);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match &res {
+                Ok(model) => {
+                    let (w, h) = model.input_dimensions();
+                    boot_stage_log(
+                        "model_open",
+                        &format!(
+                            "{} {}x{} {:?} ({:.1}ms)",
+                            cli.model.display(),
+                            w,
+                            h,
+                            model.input_format(),
+                            elapsed_ms
+                        ),
+                    );
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[tpu] failed to open model {} ({elapsed_ms:.1}ms): {err}",
+                        cli.model.display()
+                    );
+                }
+            }
+            (res, elapsed_ms)
+        });
+
+        let motor_handle = s.spawn(|| {
+            let t0 = Instant::now();
+            let res = Motor::open(&motor_config);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            match &res {
+                Ok(_) => {
+                    boot_stage_log("motor_open", &format!("{} ({:.1}ms)", cli.motor, elapsed_ms));
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[motor] failed to open {} ({elapsed_ms:.1}ms): {err}",
+                        cli.motor
+                    );
+                }
+            }
+            (res, elapsed_ms)
+        });
+
+        let arm_handle = s.spawn(|| {
+            let t0 = Instant::now();
+            let res = Arm::open(&cli.arm, 115200);
+            match res {
+                Ok(mut arm) => {
+                    boot_stage_log(
+                        "arm_open",
+                        &format!(
+                            "{} ({:.1}ms)",
+                            cli.arm,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    // 与相机上电等待并行完成机械臂归位与初始舵机脉宽回读，不阻塞首帧抓取。
+                    arm.grab_pos();
+                    let pulses = arm.read_all_pulses();
+                    boot_stage_log(
+                        "arm_ready",
+                        &format!(
+                            "grab_pos+read_all_pulses p0={:?} p1={:?} p2={:?} ({:.1}ms)",
+                            pulses.0,
+                            pulses.1,
+                            pulses.2,
+                            t0.elapsed().as_secs_f64() * 1000.0
+                        ),
+                    );
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    (Ok(arm), elapsed_ms, Some(pulses))
+                }
+                Err(err) => {
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    eprintln!("[arm] failed to open {} ({elapsed_ms:.1}ms): {err}", cli.arm);
+                    (Err(err), elapsed_ms, None)
+                }
+            }
+        });
+
+        let camera_pair = camera_handle.join().expect("camera init thread panicked");
+        let model_pair = model_handle.join().expect("model init thread panicked");
+        let motor_pair = motor_handle.join().expect("motor init thread panicked");
+        let (arm_res, arm_ms, boot_pulses) = arm_handle.join().expect("arm init thread panicked");
+        (camera_pair, model_pair, motor_pair, (arm_res, arm_ms, boot_pulses))
+    });
+
+    let wall_ms = init_wall_start.elapsed().as_secs_f64() * 1000.0;
+    let serial_sum_ms = camera_ms + model_ms + motor_ms + arm_ms;
+    boot_stage_log(
+        "init_done",
+        &format!(
+            "parallel wall={wall_ms:.1}ms (camera={camera_ms:.1}ms, model={model_ms:.1}ms, motor={motor_ms:.1}ms, arm={arm_ms:.1}ms, serial_sum={serial_sum_ms:.1}ms)"
+        ),
+    );
+
+    let camera = match camera_res {
+        Ok(camera) => camera,
+        Err(_) => std::process::exit(1),
     };
-    eprintln!("[dbg] arm opened, entering tennis hunter ...");
+    let model = match model_res {
+        Ok(model) => model,
+        Err(_) => std::process::exit(1),
+    };
+    let motor = match motor_res {
+        Ok(motor) => motor,
+        Err(_) => std::process::exit(1),
+    };
+    let arm = match arm_res {
+        Ok(arm) => arm,
+        Err(_) => std::process::exit(1),
+    };
 
     // 抓取/放桶序列跨好几秒,帧数上限会在流程中途把它截断,所以这里不再生效。
     // --frames 仍然接受,让已有的调用方(rootfs test_runner.sh、benchmark)不改也能跑。
@@ -335,7 +465,7 @@ fn run_hunt(cli: Cli) {
         },
     };
 
-    run_tennis_hunter(camera, model, motor, arm, robot_config);
+    run_tennis_hunter_with_boot_pulses(camera, model, motor, arm, robot_config, boot_pulses);
 }
 
 fn run_detect(cli: DetectCli) {
