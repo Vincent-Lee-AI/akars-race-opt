@@ -36,6 +36,9 @@ pub(crate) fn blackbox_log(msg: &str) {
     blackbox_log_with_sync(msg, true);
 }
 
+/// 串行化多线程（如 4 路并发初始化线程）对 `/root/last_run.log` 的追加写入与全盘 sync。
+static BLACKBOX_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` + `sys_sync()` 刷盘
 /// （关键状态切换或每 30 帧），兼顾满 18 FPS 实时性与断电不丢日志。
 fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
@@ -45,6 +48,9 @@ fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
     if path.is_empty() {
         return;
     }
+    let _guard = BLACKBOX_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let t_ms = boot_elapsed_ms();
     if let Ok(mut file) = std::fs::OpenOptions::new()
         .create(true)

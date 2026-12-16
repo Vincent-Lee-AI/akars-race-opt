@@ -141,5 +141,19 @@ if [[ -d "$MOUNT_DIR/usr/bin" ]]; then
     fi
 fi
 
+# 5) 预先在卡上创建空的 /root/last_run.log，彻底避开 rsext4 新建目录项在直接断电时丢失的风险；
+#    同时确保回退入口 /etc/init.d/chenlongos-akars 也默认导出 AKARS_FILE_LOG=/root/last_run.log。
+: > "$MOUNT_DIR/root/last_run.log"
+chmod 0644 "$MOUNT_DIR/root/last_run.log"
+echo "[deploy] pre-created empty /root/last_run.log"
+
+if [[ -f "$MOUNT_DIR/etc/init.d/chenlongos-akars" ]]; then
+    if ! grep -q 'AKARS_FILE_LOG' "$MOUNT_DIR/etc/init.d/chenlongos-akars"; then
+        sed -i '/^LOG=\/run\/akars\.log/a export AKARS_FILE_LOG="${AKARS_FILE_LOG-/root/last_run.log}"' \
+            "$MOUNT_DIR/etc/init.d/chenlongos-akars"
+        echo "[deploy] ensured AKARS_FILE_LOG in /etc/init.d/chenlongos-akars"
+    fi
+fi
+
 sync
 echo "=== 部署完成并已 sync，即将自动卸载 ==="

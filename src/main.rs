@@ -136,9 +136,12 @@ impl Default for ArmTestCli {
 
 fn main() {
     let _ = boot_elapsed_ms();
-    let command = match parse_cli(env::args().skip(1)) {
+    let argv: Vec<String> = env::args().skip(1).collect();
+    boot_stage_log("main_enter", &format!("args={argv:?}"));
+    let command = match parse_cli(argv.into_iter()) {
         Ok(command) => command,
         Err(message) => {
+            boot_stage_log("cli_err", &message);
             eprintln!("{message}");
             print_usage();
             std::process::exit(2);
@@ -306,6 +309,7 @@ fn run_hunt(cli: Cli) {
     ) = std::thread::scope(|s| {
         let camera_handle = s.spawn(|| {
             let t0 = Instant::now();
+            boot_stage_log("camera_start", &cli.camera);
             let res = UsbCamera::open(&cli.camera);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match &res {
@@ -325,6 +329,10 @@ fn run_hunt(cli: Cli) {
                     );
                 }
                 Err(err) => {
+                    boot_stage_log(
+                        "camera_err",
+                        &format!("{err} ({elapsed_ms:.1}ms)"),
+                    );
                     eprintln!(
                         "[camera] failed to open {} ({elapsed_ms:.1}ms): {err}",
                         cli.camera
@@ -336,6 +344,7 @@ fn run_hunt(cli: Cli) {
 
         let model_handle = s.spawn(|| {
             let t0 = Instant::now();
+            boot_stage_log("model_start", &cli.model.display().to_string());
             let res = open_model(&cli.model);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match &res {
@@ -354,6 +363,10 @@ fn run_hunt(cli: Cli) {
                     );
                 }
                 Err(err) => {
+                    boot_stage_log(
+                        "model_err",
+                        &format!("{err} ({elapsed_ms:.1}ms)"),
+                    );
                     eprintln!(
                         "[tpu] failed to open model {} ({elapsed_ms:.1}ms): {err}",
                         cli.model.display()
@@ -365,6 +378,7 @@ fn run_hunt(cli: Cli) {
 
         let motor_handle = s.spawn(|| {
             let t0 = Instant::now();
+            boot_stage_log("motor_start", &cli.motor);
             let res = Motor::open(&motor_config);
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             match &res {
@@ -372,6 +386,10 @@ fn run_hunt(cli: Cli) {
                     boot_stage_log("motor_open", &format!("{} ({:.1}ms)", cli.motor, elapsed_ms));
                 }
                 Err(err) => {
+                    boot_stage_log(
+                        "motor_err",
+                        &format!("{err} ({elapsed_ms:.1}ms)"),
+                    );
                     eprintln!(
                         "[motor] failed to open {} ({elapsed_ms:.1}ms): {err}",
                         cli.motor
@@ -383,6 +401,7 @@ fn run_hunt(cli: Cli) {
 
         let arm_handle = s.spawn(|| {
             let t0 = Instant::now();
+            boot_stage_log("arm_start", &cli.arm);
             let res = Arm::open(&cli.arm, 115200);
             match res {
                 Ok(mut arm) => {
@@ -412,6 +431,10 @@ fn run_hunt(cli: Cli) {
                 }
                 Err(err) => {
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    boot_stage_log(
+                        "arm_err",
+                        &format!("{err} ({elapsed_ms:.1}ms)"),
+                    );
                     eprintln!("[arm] failed to open {} ({elapsed_ms:.1}ms): {err}", cli.arm);
                     (Err(err), elapsed_ms, None)
                 }
