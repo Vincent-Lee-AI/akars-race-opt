@@ -695,6 +695,19 @@ impl Default for BucketTrack {
 }
 
 impl BucketTrack {
+    /// 抓到球之后进入：开始找桶。调用方此时夹爪闭合、球在手上。
+    pub fn start(&mut self) {
+        self.phase = BucketPhase::Find;
+        self.confirm = 0;
+        self.lost = 0;
+        crate::robot::blackbox_log(&format!(
+            "[bucket] start color={:?} dir={:?} backoff_first={}",
+            config::get().bucket.bucket_color,
+            config::get().bucket.search_direction,
+            config::get().bucket.backoff_before_home,
+        ));
+    }
+
     /// 桶流程是不是正在进行（主循环据此决定走不走拷贝路径）。
     pub fn is_active(&self) -> bool {
         !matches!(self.phase, BucketPhase::Idle)
@@ -715,18 +728,12 @@ impl BucketTrack {
         self.lost
     }
 
-    /// 抓到球之后进入：开始找桶。调用方此时夹爪闭合、球在手上。
-    pub fn start(&mut self) {
-        self.phase = BucketPhase::Find;
-        self.confirm = 0;
-        self.lost = 0;
-    }
-
     /// 收尾：清干净状态并把控制权交回追球。
     fn finish(&mut self) -> BucketOutcome {
         self.phase = BucketPhase::Idle;
         self.confirm = 0;
         self.lost = 0;
+        crate::robot::blackbox_log("[bucket] done -> back to chase");
         if bucket_log() {
             eprintln!("[bucket] done -> back to chase");
         }
@@ -879,6 +886,10 @@ impl BucketTrack {
                                     r.area_ratio
                                 );
                             }
+                            crate::robot::blackbox_log(&format!(
+                                "[bucket] confirmed area={:.3} cx={} -> approach",
+                                r.area_ratio, r.cx
+                            ));
                         } else if bucket_log() {
                             eprintln!(
                                 "[bucket] find: seen {}/{} area={:.3}",
@@ -933,6 +944,10 @@ impl BucketTrack {
                                     r.area_ratio, cfg.brake_ms
                                 );
                             }
+                            crate::robot::blackbox_log(&format!(
+                                "[bucket] deposit trigger area={:.3} cx={} -> brake {}ms",
+                                r.area_ratio, r.cx, cfg.brake_ms
+                            ));
                         } else {
                             let (l, rr) = bucket_approach_command(
                                 r.area_ratio,

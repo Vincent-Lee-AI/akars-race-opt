@@ -6,9 +6,28 @@ use crate::detector::Detection;
 use crate::image_bridge;
 use crate::motor::Motor;
 use crate::tpu::{InferTiming, InferenceConfig, ModelInputFormat, YoloModel};
+use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// 轻量黑匣子日志：设置 `AKARS_FILE_LOG=/root/last_run.log` 时，仅在关键状态切换或
+/// 抽样帧追加落盘（单次运行仅数 KB，不影响实时帧率），方便无串口插卡复盘。
+pub(crate) fn blackbox_log(msg: &str) {
+    let Some(path) = std::env::var_os("AKARS_FILE_LOG") else {
+        return;
+    };
+    if path.is_empty() {
+        return;
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{msg}");
+    }
+}
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -341,6 +360,20 @@ pub fn run_tennis_hunter(
         return;
     }
     eprintln!("[tpu] model input format: {input_format:?}");
+    blackbox_log(&format!(
+        "=== boot frame={}x{} model={}x{} fmt={:?} grab={:.2}/{:.2} chase={}/{}/{} scale={} ===",
+        0,
+        0,
+        model_w,
+        model_h,
+        input_format,
+        config::get().grab.grab_area,
+        config::get().grab.grab_area_max,
+        config::get().chassis.chase_speed_far,
+        config::get().chassis.chase_speed_mid,
+        config::get().chassis.chase_speed_near,
+        config::get().motor.speed_scale,
+    ));
     let mut input_buffer = vec![0u8; input_len];
 
     arm.grab_pos();
@@ -637,20 +670,24 @@ fn handle_detections(
         robot.gate.ema, best.score, robot.gate.engaged
     );
 
-    // 球底出镜头 = 面积读数失真的贴脸区,和"太近"同义。复用既有的分段
-    // Backoff 脉冲后退,不另设连续倒车机制。只拦未 engage 的逼近:已 engage
-    // 的车在逐帧刹车、即将交接抓取序列(其太近分支自有后退复判),在这里
-    // 抢刀会把滑进裁切区的正常抓取砍成"追-退"死循环。
-    if ball_bottom_clipped(best, image_h) && !robot.gate.engaged {
+    let clipped = ball_bottom_clipped(best, image_h);
+    if clipped && !robot.gate.engaged {
+        let y2 = best.bbox.y + best.bbox.h / 2.0;
         eprintln!(
-            "[grab] ball bottom clipped (ema={:.3}), backing off",
-            robot.gate.ema
+            "[grab] clipped signal ignored in chase (raw={area_ratio:.3} ema={:.3} w={:.1} h={:.1} y2={y2:.1})",
+            robot.gate.ema, best.bbox.w, best.bbox.h
         );
-        robot.status = RobotStatus::GrabTennis;
-        robot.steer_phase = SteerPhase::Straight;
-        motor.brake();
-        begin_backoff(robot);
-        return Some(offset);
+    }
+    if frame_should_blackbox_log(robot.miss_count) {
+        blackbox_log(&format!(
+            "[detect] raw={area_ratio:.3} ema={:.3} cx={ball_cx} w={:.1} h={:.1} y2={:.1} eng={} ctr={centered} spd={}",
+            robot.gate.ema,
+            best.bbox.w,
+            best.bbox.h,
+            best.bbox.y + best.bbox.h / 2.0,
+            robot.gate.engaged,
+            straight_forward(robot.gate.ema, robot.gate.engaged),
+        ));
     }
 
     // 确认驻留:时间窗到点才交接抓取状态机,单帧抖动由 EMA+滞回吸收,
@@ -880,18 +917,40 @@ fn brake_scale(offset: i32, prev_offset: Option<i32>) -> f32 {
     ((room - travel) / (travel * (margin - 1.0))).clamp(0.0, 1.0)
 }
 
-/// 接近速度分级:远处快跑,近了减速。进入抓取距离(≥ GRAB_AREA)后返回 0,
-/// 那时只该对准、不该再往前顶。
+/// 抽样写黑匣子日志的节流计数（每 20 帧记 1 行，避免拖慢帧率）。
+static BLACKBOX_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn frame_should_blackbox_log(_miss_count: i32) -> bool {
+    let n = BLACKBOX_TICK.fetch_add(1, Ordering::Relaxed);
+    n % 20 == 0
+}
+
+/// 接近速度平滑分级：远处全速 `chase_speed_far`，中远到中近区间按物理距离
+/// `z = 1/√area` 连续线性减速到 `chase_speed_mid`，中近到抓取前平滑降到
+/// `chase_speed_near`，避免阶跃降档导致的滑行过冲。进入抓取距离(`≥ grab_area`)后返回 0。
 fn approach_speed(area_ratio: f32) -> i32 {
     let cfg = config::get();
-    if area_ratio >= cfg.grab.grab_area {
+    let grab = cfg.grab.grab_area.max(0.01);
+    let far = cfg.chassis.chase_far_area.clamp(0.001, grab - 0.002);
+    let mid = cfg.chassis.chase_mid_area.clamp(far + 0.001, grab - 0.001);
+    let v_far = cfg.chassis.chase_speed_far as f32;
+    let v_mid = cfg.chassis.chase_speed_mid as f32;
+    let v_near = cfg.chassis.chase_speed_near as f32;
+
+    if area_ratio >= grab {
         0
-    } else if area_ratio < cfg.chassis.chase_far_area {
+    } else if area_ratio < far {
         cfg.chassis.chase_speed_far
-    } else if area_ratio < cfg.chassis.chase_mid_area {
-        cfg.chassis.chase_speed_mid
+    } else if area_ratio < mid {
+        // 在物理距离 z = 1/√area 上线性插值，减速体感匀速平滑。
+        let z_far = 1.0 / far.sqrt();
+        let z_mid = 1.0 / mid.sqrt();
+        let z = 1.0 / area_ratio.max(0.0001).sqrt();
+        let t = ((z_far - z) / (z_far - z_mid).max(1e-4)).clamp(0.0, 1.0);
+        (v_far + (v_mid - v_far) * t).round().clamp(0.0, 100.0) as i32
     } else {
-        cfg.chassis.chase_speed_near
+        let t = ((area_ratio - mid) / (grab - mid).max(1e-4)).clamp(0.0, 1.0);
+        (v_mid + (v_near - v_mid) * t).round().clamp(0.0, 100.0) as i32
     }
 }
 
@@ -910,15 +969,6 @@ fn backoff_pulse(motor: &mut Motor) {
     motor.brake();
 }
 
-/// 直接进入一段后退脉冲(球底出镜头时的贴脸脱离路径;内部重置门控,把
-/// 这轮当全新的"太近"处理)。分段节奏与 start_grab 的太近分支一致。
-fn begin_backoff(robot: &mut RobotState) {
-    robot.gate.reset();
-    robot.backoff_retries = 0;
-    robot.steer_phase = SteerPhase::Straight;
-    robot.grab_phase = GrabPhase::Backoff;
-}
-
 /// 确认够近且居中后进入抓取序列。太近的话先安排一段后退,否则直接开始左转微调。
 fn start_grab(robot: &mut RobotState, area_ratio: f32) {
     let cfg = config::get();
@@ -928,8 +978,16 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32) {
 
     if area_ratio >= cfg.grab.grab_area_max {
         eprintln!("[grab] too close, backing up first");
+        blackbox_log(&format!(
+            "[grab] start_grab ema={area_ratio:.3} >= max={:.3} -> Backoff",
+            cfg.grab.grab_area_max
+        ));
         robot.grab_phase = GrabPhase::Backoff;
     } else {
+        blackbox_log(&format!(
+            "[grab] start_grab ema={area_ratio:.3} -> Turn (cnt={} dir={:?})",
+            cfg.grab.grab_turn_count, cfg.grab.grab_turn_direction
+        ));
         robot.grab_phase = GrabPhase::Turn;
     }
 }
@@ -993,7 +1051,8 @@ fn backoff_next(area: f32, clipped: bool, cfg: &config::Config, retries: u32) ->
     } else if too_close {
         // 重试封顶仍贴脸:盲转硬抓比放弃危险得多,回追球重新平滑逼近。
         BackoffNext::Abort
-    } else if area < cfg.grab.grab_area {
+    } else if area < cfg.grab.grab_area * 0.85 {
+        // 留 15% 下容差，避免轻微退过 grab_area 就直接放弃重追造成前进/后退死循环。
         BackoffNext::Abort
     } else {
         BackoffNext::Turn
@@ -1043,13 +1102,23 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
                     );
                     robot.grab_phase = GrabPhase::Backoff;
                 }
-                BackoffNext::Turn => robot.grab_phase = GrabPhase::Turn,
+                BackoffNext::Turn => {
+                    blackbox_log(&format!(
+                        "[grab] backoff ok (ema={:.3}) -> Turn",
+                        robot.gate.ema
+                    ));
+                    robot.grab_phase = GrabPhase::Turn;
+                }
                 BackoffNext::Abort => {
                     // 退过头、未再看到球、或封顶仍贴脸:别硬抓,回追球重新逼近。
                     eprintln!(
                         "[grab] backoff gave up (ema={:.3} clipped={}) -> re-approach",
                         robot.gate.ema, robot.ball_clipped
                     );
+                    blackbox_log(&format!(
+                        "[grab] backoff abort (ema={:.3} clipped={}) -> re-approach",
+                        robot.gate.ema, robot.ball_clipped
+                    ));
                     robot.gate.reset();
                     robot.grab_phase = GrabPhase::Idle;
                     robot.status = RobotStatus::ChaseTennis;
@@ -1068,6 +1137,7 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             // 返回值是抬臂后读回的夹爪角度:夹到球才会走向桶/放球,空合(含抬臂
             // 途中掉球)则回追球重来。
             let verdict = arm.grab();
+            blackbox_log(&format!("[arm] grab verdict={verdict:?}"));
             // 上面两段都是阻塞的,`now` 已过期,收尾计时从当前重新起算。
             finish_grab(robot, Instant::now(), bucket_mode, verdict);
         }
@@ -1696,11 +1766,21 @@ mod tests {
 
     #[test]
     fn approach_speed_grades_with_distance() {
+        // 远处保持全速、进入抓取距离归零，中间连续单调不增平滑减速。
         assert_eq!(approach_speed(0.05), CHASE_SPEED_FAR);
-        assert_eq!(approach_speed(0.20), CHASE_SPEED_MID);
-        assert_eq!(approach_speed(0.35), CHASE_SPEED_NEAR);
-        // 已进入抓取距离:只对准,不再前进。
         assert_eq!(approach_speed(GRAB_AREA), 0);
+        let mut prev = CHASE_SPEED_FAR;
+        for step in 1..=40 {
+            let area = step as f32 * 0.01;
+            let spd = approach_speed(area);
+            assert!(
+                spd <= prev,
+                "area={area:.2} 速度反升: prev={prev}, cur={spd}"
+            );
+            prev = spd;
+        }
+        assert!(approach_speed(0.20) <= CHASE_SPEED_FAR && approach_speed(0.20) >= CHASE_SPEED_NEAR);
+        assert!(approach_speed(0.35) <= CHASE_SPEED_MID && approach_speed(0.35) >= CHASE_SPEED_NEAR);
         assert!(CHASE_SPEED_FAR > CHASE_SPEED_MID && CHASE_SPEED_MID > CHASE_SPEED_NEAR);
         // 最低档不能低于实测能推得动整车的量级(老 CHASE_SPEED = 20)。
         assert!(CHASE_SPEED_NEAR >= 20);
