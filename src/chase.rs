@@ -564,10 +564,11 @@ mod tests {
     fn option_b_1m_straight_high_stiction_lands_in_grab_window() {
         let cfg: Config =
             toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        let z_grab = cfg.chassis.chase_dist_scale / cfg.grab.grab_area.sqrt();
         let (z, y, t) = run_option_b_sim(&cfg, 1.00, 0.0, 15.5, 21.5, &[], None);
         assert!(
-            (0.095..=0.122).contains(&z),
-            "1m 直线+高静摩擦应稳停入抓球窗口: z={z:.3}m y={y:.3}m t={t:.2}s"
+            (z_grab - 0.020..=z_grab + 0.010).contains(&z),
+            "1m 直线+高静摩擦应稳停入抓球窗口({z_grab:.3}m): z={z:.3}m y={y:.3}m t={t:.2}s"
         );
         assert!(y.abs() < 0.02, "直线应几乎零偏航: y={y:.3}m");
         assert!(t < 4.5, "1m 闭环追球耗时应明显缩短: t={t:.2}s");
@@ -577,11 +578,12 @@ mod tests {
     fn option_b_lateral_offset_recovers_even_above_spin_stiction() {
         let cfg: Config =
             toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        let z_grab = cfg.chassis.chase_dist_scale / cfg.grab.grab_area.sqrt();
         for y0 in [0.15_f32, -0.15, 0.25] {
             let (z, y, t) = run_option_b_sim(&cfg, 1.00, y0, 15.5, 22.0, &[], None);
             assert!(
-                (0.095..=0.122).contains(&z),
-                "偏置 y0={y0} 应稳停入抓球窗口: z={z:.3}m y={y:.3}m t={t:.2}s"
+                (z_grab - 0.020..=z_grab + 0.020).contains(&z),
+                "偏置 y0={y0} 应稳停入抓球窗口({z_grab:.3}m): z={z:.3}m y={y:.3}m t={t:.2}s"
             );
             assert!(
                 y.abs() < 0.025,
@@ -594,10 +596,11 @@ mod tests {
     fn option_b_handles_dropouts_and_outlier_without_pushing_ball() {
         let cfg: Config =
             toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        let z_grab = cfg.chassis.chase_dist_scale / cfg.grab.grab_area.sqrt();
         let (z, y, _) = run_option_b_sim(&cfg, 1.00, 0.05, 15.5, 21.5, &[40, 41, 42], Some(22));
         assert!(
-            (0.095..=0.122).contains(&z),
-            "短漏检+单帧野值不能触发顶球: z={z:.3}m y={y:.3}m"
+            (z_grab - 0.020..=z_grab + 0.015).contains(&z),
+            "短漏检+单帧野值不能触发顶球({z_grab:.3}m): z={z:.3}m y={y:.3}m"
         );
     }
 
@@ -617,10 +620,12 @@ mod tests {
     fn option_b_does_not_stall_3mm_before_grab_line() {
         let cfg: Config =
             toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
-        let (z, y, t) = run_option_b_sim(&cfg, 0.118, 0.0, 17.0, 21.5, &[], None);
+        let z_grab = cfg.chassis.chase_dist_scale / cfg.grab.grab_area.sqrt();
+        let z_start = z_grab + 0.003;
+        let (z, y, t) = run_option_b_sim(&cfg, z_start, 0.0, 17.0, 21.5, &[], None);
         assert!(
-            z <= 0.116,
-            "停在抓球线前 3mm 时也必须破静摩擦进入抓球区，不得死等: z={z:.3}m y={y:.3}m t={t:.2}s"
+            z <= z_grab + 0.001,
+            "停在抓球线前 3mm({z_start:.3}m)时也必须破静摩擦进入抓球区({z_grab:.3}m): z={z:.3}m y={y:.3}m t={t:.2}s"
         );
         assert!(
             t < 1.5,

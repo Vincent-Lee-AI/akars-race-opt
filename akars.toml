@@ -1,15 +1,17 @@
-# akars 混合闭环配置（第6次修改·选项B：消除3mm静摩擦死锁 + 舵机4位补零时间T1000!与电压/发送诊断）
+# akars 混合闭环配置（第7次修改·果断抓球窗口 + 放宽近距居中 + 4位补零舵机协议）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第6次修改）：
-# 1. 纵向抗静摩擦缓爬取消 dz>6mm 门槛，球前 3mm 也可立即破静摩擦进入抓球区，彻底消除 32 秒原地卡死；
-# 2. 机械臂 set_angle 严格按原厂 aka-capp 协议格式化为 4 位补零时间（T{time_ms:04}!），
-#    grab_move_time_ms 恢复原厂 1000ms 并配合 1150/1000/1150ms 到位稳定窗，同时黑匣子记录全部舵机 TX 与 PRV 电压探测。
+# 本次修改要点（第7次修改）：
+# 1. 放宽居中门限并恢复近距放宽（center_margin=60, margin_proximity_gain=1.2，近距放宽至 ~±86px），
+#    彻底消除球到最佳位置却因微偏不下爪的犹豫；
+# 2. 拓宽抓球窗口（grab_area=0.36, grab_area_max=0.52，物理深度由 9mm 扩至 ~2.5cm）并缩短确认驻留
+#    （grab_confirm_ms=50ms），一到位即果断下爪；
+# 3. 保留原厂 4 位补零舵机协议（grab_move_time_ms=1000 -> T1000!）与全盘 sync() 黑匣子落盘。
 
 [chassis]
 reference_frame_width = 640.0
-center_margin = 35
-margin_proximity_gain = 0.0
+center_margin = 60
+margin_proximity_gain = 1.2
 lane_break_px = 18
 turn_pulse_speed = 30
 turn_pulse_speed_diff = 14
@@ -37,14 +39,14 @@ backward_speed = 34
 turn_reverse = false
 
 [grab]
-grab_area = 0.39
-grab_area_max = 0.46
+grab_area = 0.36
+grab_area_max = 0.52
 grab_turn_count = 2
 grab_turn_speed = 30
 grab_turn_direction = "left"
 area_filter_alpha = 0.50
 grab_hysteresis_frac = 0.1
-grab_confirm_ms = 120
+grab_confirm_ms = 50
 lost_grace_frames = 8
 grab_backoff_ms = 150
 grab_turn_ms = 240

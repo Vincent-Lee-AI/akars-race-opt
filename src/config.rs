@@ -521,7 +521,10 @@ mod tests {
         assert!((cfg.arm.servo1_ready - 20.0).abs() < 1e-3);
         assert_eq!(cfg.motor.speed_scale, 60);
         assert_eq!(cfg.motor.min_speed, 18);
-        assert!((cfg.grab.grab_area_max - 0.46).abs() < 1e-3);
+        assert_eq!(cfg.chassis.center_margin, 60);
+        assert!((cfg.chassis.margin_proximity_gain - 1.2).abs() < 1e-3);
+        assert!((cfg.grab.grab_area - 0.36).abs() < 1e-3);
+        assert!((cfg.grab.grab_area_max - 0.52).abs() < 1e-3);
         assert_eq!(cfg.grab.grab_turn_speed, 30);
         assert_eq!(cfg.grab.grab_turn_ms, 240);
         assert_eq!(cfg.arm.grab_move_time_ms, 1000);
@@ -531,7 +534,7 @@ mod tests {
         assert_eq!(cfg.chassis.lane_break_px, 18);
         assert_eq!(cfg.chassis.turn_pulse_speed, 30);
         assert_eq!(cfg.chassis.turn_pulse_speed_diff, 14);
-        assert_eq!(cfg.grab.grab_confirm_ms, 120);
+        assert_eq!(cfg.grab.grab_confirm_ms, 50);
     }
 
     /// `search_direction` 和 `backoff_before_home` 能正常解析，缺省保持旧行为。
