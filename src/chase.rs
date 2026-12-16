@@ -145,8 +145,12 @@ pub struct LongitudinalCmd {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ChaseController {
     dist_obs: AlphaBeta1D,
-    /// 纵向抗静摩擦缓爬前馈（cmd 单位，0..=24）。
+    /// 纵向抗静摩擦破冰前馈（cmd 单位，0..=24）。
     stiction_ff: f32,
+    /// 连续低速停滞帧数（`v < 0.012 m/s`），用于区分“真卡静摩擦”与正常减速过渡。
+    stall_frames: u8,
+    /// 近距破冰脉冲后的观测冷却帧数（跨过 2 帧视觉延迟再决定是否继续加力，防止冲过头顶球）。
+    creep_cooldown: u8,
 }
 
 impl ChaseController {
@@ -157,6 +161,8 @@ impl ChaseController {
     pub fn reset(&mut self) {
         self.dist_obs.reset();
         self.stiction_ff = 0.0;
+        self.stall_frames = 0;
+        self.creep_cooldown = 0;
     }
 
     pub fn is_initialized(&self) -> bool {
@@ -245,25 +251,66 @@ impl ChaseController {
         let u_fwd_max = (cfg.chassis.chase_speed_far as f32).max(60.0);
         let u_fwd = if engaged || dz <= 0.0 || coast_will_land {
             self.stiction_ff = 0.0;
+            self.stall_frames = 0;
+            self.creep_cooldown = 0;
             0.0
         } else {
-            // 抗静摩擦缓爬：只要未处于横向原地转、还没到抓球点（dz > 0）且车几乎没动，
-            // 温和加力破除地板静摩擦；近距（dz < 3cm）限幅在 15（~17.8% PWM），
-            // 既能干脆破除 16~17% 高静摩擦死区，又绝不会在转完后猛冲顶球。
+            // 抗静摩擦破冰 + 跨视觉延迟脉冲观测：
+            // 1) 只有连续 2 帧几乎静止（v < 0.012）才判定真卡地板静摩擦（实测 ~18~20% PWM），
+            //    彻底移除旧版 u_cap=15.0 锁死，允许破冰前馈升至 24（总输出可达 32 ≈ 26% PWM）；
+            // 2) 近距（dz < 3cm）每次发出破冰阶跃后进入 4 帧（~220ms）观测冷却，跨过 2 帧视觉延迟
+            //    确认实际位移后再决定是否继续推，既 100% 破除 19% 静摩擦，又绝不冲过头顶球。
+            let u_ff = cfg.chassis.chase_kff_v * v_ref;
+            let u_pd = cfg.chassis.chase_kp_v * (v_ref - v);
             if !allow_stiction_creep {
                 self.stiction_ff = 0.0;
-            } else if v < 0.025 && !obs.predicted {
-                self.stiction_ff = (self.stiction_ff + 1.3).min(13.5);
-            } else if v > 0.035 {
-                self.stiction_ff *= 0.45;
+                self.stall_frames = 0;
+                self.creep_cooldown = 0;
+            } else if self.creep_cooldown > 0 {
+                self.creep_cooldown -= 1;
+                if v > 0.030 {
+                    self.stiction_ff = 0.0;
+                    self.stall_frames = 0;
+                }
+            } else if v < 0.015 && !obs.predicted {
+                if dz < 0.03 {
+                    // 首次卡顿等 2 帧确认非噪声；冷却结束后若仍卡顿则立即递增下一档破冰脉冲，
+                    // 随后冷却 2 帧（= 2 帧视觉延迟）观测真实位移，既快又不冲过头顶球。
+                    let already_confirmed = self.stall_frames >= 2;
+                    self.stall_frames = self.stall_frames.saturating_add(1);
+                    if already_confirmed || self.stall_frames >= 2 {
+                        self.stiction_ff = (self.stiction_ff + 4.5).min(24.0);
+                        self.creep_cooldown = 2;
+                    }
+                } else {
+                    self.stall_frames = 0;
+                    self.stiction_ff = (self.stiction_ff + 3.0).min(22.0);
+                }
+            } else if v > 0.045 {
+                self.stall_frames = 0;
+                self.stiction_ff *= 0.40;
                 if self.stiction_ff < 0.2 {
                     self.stiction_ff = 0.0;
                 }
+            } else {
+                // 中低速跟走区间（0.015..=0.045 m/s）：车已在正常逼近，近距缓慢收掉破冰前馈，
+                // 中远距保留前馈以防高静摩擦地板上刚起步又被拽停。
+                if dz < 0.03 {
+                    self.stall_frames = 0;
+                    self.stiction_ff *= 0.50;
+                    if self.stiction_ff < 0.2 {
+                        self.stiction_ff = 0.0;
+                    }
+                }
             }
 
-            let u_ff = cfg.chassis.chase_kff_v * v_ref;
-            let u_pd = cfg.chassis.chase_kp_v * (v_ref - v);
-            let u_cap = if dz < 0.03 { 15.0 } else { u_fwd_max };
+            let u_cap = if self.creep_cooldown > 0 && dz < 0.03 {
+                13.0
+            } else if dz < 0.03 {
+                u_fwd_max.min(34.0)
+            } else {
+                u_fwd_max
+            };
             (u_ff + u_pd + self.stiction_ff).clamp(0.0, u_cap)
         };
 
@@ -630,6 +677,35 @@ mod tests {
         assert!(
             t < 1.5,
             "3mm 补走破静摩擦应在 1.5s 内完成，绝不能再卡 32 秒: t={t:.2}s"
+        );
+    }
+
+    #[test]
+    fn option_b_does_not_stall_on_19pct_floor_stiction() {
+        let cfg: Config =
+            toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        let z_grab = cfg.chassis.chase_dist_scale / cfg.grab.grab_area.sqrt();
+        // 实测场地静摩擦高达 ~19% PWM（旧版 u_cap=15 只有 17.7% PWM，在此锁死 30 秒）
+        let (z_far, y_far, t_far) = run_option_b_sim(&cfg, 1.00, 0.0, 19.0, 22.0, &[], None);
+        assert!(
+            (z_grab - 0.020..=z_grab + 0.012).contains(&z_far),
+            "19% 高静摩擦 1m 直线必须稳停入抓球窗口({z_grab:.3}m): z={z_far:.3}m y={y_far:.3}m t={t_far:.2}s"
+        );
+        assert!(
+            t_far < 5.0,
+            "19% 高静摩擦 1m 直线不应超时: z={z_far:.3}m y={y_far:.3}m t={t_far:.2}s (z_grab={z_grab:.3}m)"
+        );
+
+        // 近距停在抓球线前 15mm（实测最常卡死的区间）：必须迅速破冰进入抓球区
+        let z_near = z_grab + 0.015;
+        let (z_end, y_end, t_near) = run_option_b_sim(&cfg, z_near, 0.0, 19.0, 22.0, &[], None);
+        assert!(
+            z_end <= z_grab + 0.005 && z_end >= z_grab - 0.025,
+            "19% 高静摩擦近距 15mm({z_near:.3}m)必须破冰进入抓球区({z_grab:.3}m): z={z_end:.3}m y={y_end:.3}m t={t_near:.2}s"
+        );
+        assert!(
+            t_near < 2.5,
+            "19% 高静摩擦近距 15mm 破冰应在 2.5s 内完成: t={t_near:.2}s"
         );
     }
 

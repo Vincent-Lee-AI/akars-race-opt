@@ -3,8 +3,8 @@ use akars::camera::UsbCamera;
 use akars::config::{self, DEFAULT_CONFIG_PATH};
 use akars::motor::{Motor, MotorConfig};
 use akars::robot::{
-    RobotConfig, boot_elapsed_ms, boot_stage_log, install_signal_handlers,
-    run_tennis_hunter_with_boot_pulses,
+    RobotConfig, boot_elapsed_ms, boot_stage_log, boot_stage_log_buffered,
+    install_signal_handlers, run_tennis_hunter_with_boot_pulses,
 };
 use akars::tpu::{InferenceConfig, open_model};
 use akars::web::{WebConfig, serve};
@@ -401,11 +401,11 @@ fn run_hunt(cli: Cli) {
 
         let arm_handle = s.spawn(|| {
             let t0 = Instant::now();
-            boot_stage_log("arm_start", &cli.arm);
+            boot_stage_log_buffered("arm_start", &cli.arm);
             let res = Arm::open(&cli.arm, 115200);
             match res {
                 Ok(mut arm) => {
-                    boot_stage_log(
+                    boot_stage_log_buffered(
                         "arm_open",
                         &format!(
                             "{} ({:.1}ms)",
@@ -413,8 +413,9 @@ fn run_hunt(cli: Cli) {
                             t0.elapsed().as_secs_f64() * 1000.0
                         ),
                     );
-                    // 与相机上电等待并行完成机械臂归位与初始舵机脉宽回读，不阻塞首帧抓取。
-                    arm.grab_pos();
+                    // 与相机上电等待并行完成机械臂归位与初始舵机脉宽回读，不阻塞首帧抓取；
+                    // 使用 grab_pos_boot 合并开机 4 次冗余 sys_sync()，由下方 arm_ready 一次性同步落盘。
+                    arm.grab_pos_boot();
                     let pulses = arm.read_all_pulses();
                     boot_stage_log(
                         "arm_ready",

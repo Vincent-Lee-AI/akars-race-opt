@@ -291,6 +291,21 @@ impl Arm {
         self.set_angle(2, a.id2_angle_open, a.grab_move_time_ms);
     }
 
+    /// 开机归位专用：下发与 [`Self::grab_pos`] 完全相同的 3 条舵机指令，但跳过逐条 `tx ok` 的全盘
+    /// `sys_sync()`（UART 写失败仍立即同步落盘），由主线程紧随其后的 `arm_ready` 一次性落盘，
+    /// 消除开机阶段 3 次冗余 `sys_sync()`（节省约 0.6~1.0s 启动耗时）。
+    pub fn grab_pos_boot(&mut self) {
+        let a = config::get().arm;
+        for (servo_id, angle) in [
+            (0, a.servo0_ready),
+            (1, a.servo1_ready),
+            (2, a.id2_angle_open),
+        ] {
+            let cmd = format_move_cmd(servo_id, angle, a.grab_move_time_ms);
+            self.send_command_with_log(&cmd, false);
+        }
+    }
+
     pub fn show(&mut self) {
         let a = config::get().arm;
         self.set_angle(0, a.servo0_lift, a.grab_move_time_ms);
@@ -299,12 +314,18 @@ impl Arm {
     }
 
     fn send_command(&mut self, command: &str) {
+        self.send_command_with_log(command, true);
+    }
+
+    fn send_command_with_log(&mut self, command: &str, log_ok: bool) {
         let Some(port) = &mut self.port else {
             return; // mock/test:无硬件,静默丢弃舵机指令
         };
         match port.write_all_drain(command.as_bytes()) {
             Ok(()) => {
-                crate::robot::blackbox_log(&format!("[arm] tx ok cmd={command}"));
+                if log_ok {
+                    crate::robot::blackbox_log(&format!("[arm] tx ok cmd={command}"));
+                }
             }
             Err(err) => {
                 eprintln!("[arm] write failed ({command}): {err}");

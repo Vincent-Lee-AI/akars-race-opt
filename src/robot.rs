@@ -29,6 +29,16 @@ pub fn boot_stage_log(stage: &str, detail: &str) {
     blackbox_log(&line);
 }
 
+/// 启动阶段中间打点：写 stderr 并追加写入黑匣子缓冲（不单独触发全盘 `sys_sync()`），
+/// 由紧随其后的里程碑 `boot_stage_log`（如 `arm_ready` / `arm_err`）一次 `sys_sync()` 原子落盘，
+/// 避免开机并发初始化线程串行争抢 `BLACKBOX_MUTEX` 拖慢启动。
+pub fn boot_stage_log_buffered(stage: &str, detail: &str) {
+    let ms = boot_elapsed_ms();
+    let line = format!("[boot +{ms:5}ms] {stage}: {detail}");
+    eprintln!("{line}");
+    blackbox_log_with_sync(&line, false);
+}
+
 /// 轻量黑匣子日志：设置 `AKARS_FILE_LOG=/root/last_run.log` 时，仅在关键状态切换或
 /// 抽样帧追加落盘并立即 `sync_data()` + `sys_sync()` 刷入 ext4（StarryOS 默认无周期 writeback，
 /// 且新建文件仅 `fdatasync` 不刷父目录项，必须 `sync()` 才能保证直接断电不丢日志）。
@@ -60,21 +70,35 @@ fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let t_ms = boot_elapsed_ms();
-    match std::fs::OpenOptions::new()
+    let line = format!("[{t_ms:6}ms] {msg}\n");
+    let open_res = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-    {
+        .or_else(|_| {
+            // 兜底：若 rsext4 对 O_APPEND 异常，则回退到普通 write + seek(End)
+            std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(&path)
+        });
+    match open_res {
         Ok(mut file) => {
-            if let Err(err) = writeln!(file, "[{t_ms:6}ms] {msg}") {
+            let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0));
+            if let Err(err) = file.write_all(line.as_bytes()) {
                 eprintln!("[blackbox] write failed ({}): {err}", path.display());
             } else if sync_now {
                 let _ = file.sync_data();
+                drop(file);
                 crate::linux::sync_all();
             }
         }
         Err(err) => {
             eprintln!("[blackbox] open failed ({}): {err}", path.display());
+            let _ = std::fs::write(
+                "/tmp/last_run_err.log",
+                format!("[{t_ms:6}ms] open {} failed: {err}\n", path.display()),
+            );
         }
     }
 }
@@ -1088,6 +1112,7 @@ fn servo_step_with_lon(
 
 /// 每帧一次的转向决策（保留供既有单元测试验证）。
 #[cfg(test)]
+#[allow(dead_code)]
 fn servo_step(
     offset: i32,
     prev_offset: Option<i32>,
@@ -1433,9 +1458,16 @@ enum BackoffNext {
 }
 
 fn backoff_next(area: f32, clipped: bool, cfg: &config::Config, retries: u32) -> BackoffNext {
-    // 裁切区里面积被钉在饱和值附近不再变化,ema 可能远低于 grab_area_max;
-    // 所以"球底出镜头"单独就是"仍然太近",与面积判定取并。
-    let too_close = area >= cfg.grab.grab_area_max || clipped;
+    // 640x360 画面下，抓球甜点（area ≈ 0.42..0.52）的球框直径已达 310~345px，正常完整圆球
+    // 中心略偏下就会自然触及底边余量（y2 ≥ 356），但并非贴脸裁切。
+    // 因此仅在以下三类真正过近/裁切失真时继续后退：
+    // 1) 面积已达 grab_area_max；
+    // 2) 贴边且面积已逼近上限（≥ 0.90 * grab_area_max，覆盖长宽差削矮畸变）；
+    // 3) 贴边且面积异常偏低（< 0.85 * grab_area，覆盖大半个球已出底边导致面积塌陷）。
+    let near_max_clipped = area >= cfg.grab.grab_area_max * 0.90;
+    let lost_low_clipped = area < cfg.grab.grab_area * 0.85;
+    let too_close =
+        area >= cfg.grab.grab_area_max || (clipped && (near_max_clipped || lost_low_clipped));
     if too_close && retries < GRAB_BACKOFF_RETRY_MAX {
         BackoffNext::ReBackoff
     } else if too_close {
@@ -1494,8 +1526,8 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
                 }
                 BackoffNext::Turn => {
                     blackbox_log(&format!(
-                        "[grab] backoff ok (ema={:.3}) -> Turn",
-                        robot.gate.ema
+                        "[grab] backoff ok (ema={:.3} clipped={}) -> Turn",
+                        robot.gate.ema, robot.ball_clipped
                     ));
                     robot.grab_phase = GrabPhase::Turn;
                 }
@@ -2347,6 +2379,25 @@ mod tests {
             BackoffNext::Abort,
             "没看到球(未观测)不得硬抓"
         );
+        // 贴边但面积处于抓球甜点中段（0.85*grab_area .. 0.90*grab_area_max）→ 正常进 Turn，不误 Abort；
+        // 贴边且面积逼近上限（≥ 0.90*grab_area_max，如削矮畸变）→ 仍判过近 ReBackoff。
+        assert_eq!(
+            backoff_next(0.28, true, &cfg, 0),
+            BackoffNext::Turn,
+            "甜点中段仅触及底边余量不应误判过近或 Abort"
+        );
+        assert_eq!(
+            backoff_next(0.33, true, &cfg, 0),
+            BackoffNext::ReBackoff,
+            "逼近面积上限且贴边仍应继续后退"
+        );
+        // 实车窗口（grab_area=0.42, grab_area_max=0.58）：实测 3/3 稳抓甜点 ema=0.48 即使贴边也应直接 Turn。
+        let mut board = config::Config::default();
+        board.grab.grab_area = 0.42;
+        board.grab.grab_area_max = 0.58;
+        assert_eq!(backoff_next(0.48, true, &board, 0), BackoffNext::Turn);
+        assert_eq!(backoff_next(0.54, true, &board, 0), BackoffNext::ReBackoff);
+        assert_eq!(backoff_next(0.59, false, &board, 0), BackoffNext::ReBackoff);
     }
 
     /// 球底贴出画面底边即判裁切;余量 BOTTOM_CLIP_PX 内算贴边。
