@@ -525,12 +525,13 @@ mod tests {
         assert_eq!(cfg.grab.grab_turn_speed, 30);
         assert_eq!(cfg.grab.grab_turn_ms, 240);
         assert_eq!(cfg.arm.grab_move_time_ms, 650);
-        assert!((cfg.chassis.chase_v_max - 0.60).abs() < 1e-3);
+        assert!((cfg.chassis.chase_v_max - 0.62).abs() < 1e-3);
         assert!((cfg.chassis.chase_brake_decel - 0.28).abs() < 1e-3);
         assert!((cfg.chassis.chase_brake_lag_s - 0.24).abs() < 1e-3);
         assert_eq!(cfg.chassis.lane_break_px, 18);
         assert_eq!(cfg.chassis.turn_pulse_speed, 30);
-        assert_eq!(cfg.chassis.turn_pulse_speed_diff, 10);
+        assert_eq!(cfg.chassis.turn_pulse_speed_diff, 14);
+        assert_eq!(cfg.grab.grab_confirm_ms, 120);
     }
 
     /// `search_direction` 和 `backoff_before_home` 能正常解析，缺省保持旧行为。
