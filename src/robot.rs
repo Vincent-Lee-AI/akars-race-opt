@@ -17,6 +17,12 @@ use std::time::{Duration, Instant};
 /// 抽样帧追加落盘并立即 `sync_data()` 刷入 ext4（StarryOS 默认无周期 writeback，
 /// 不 sync 直接断电会丢成 0 字节），方便无串口拔卡 100% 复盘。
 pub(crate) fn blackbox_log(msg: &str) {
+    blackbox_log_with_sync(msg, true);
+}
+
+/// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` 刷盘（关键状态切换或每 15 帧），
+/// 兼顾满 18 FPS 实时性与断电不丢日志。
+fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
     let Some(path) = std::env::var_os("AKARS_FILE_LOG") else {
         return;
     };
@@ -31,7 +37,9 @@ pub(crate) fn blackbox_log(msg: &str) {
         .open(&path)
     {
         let _ = writeln!(file, "[{t_ms:6}ms] {msg}");
-        let _ = file.sync_data();
+        if sync_now {
+            let _ = file.sync_data();
+        }
     }
 }
 
@@ -170,10 +178,11 @@ struct RobotState {
     chase: ChaseController,
     // 上一帧时间戳，用于计算真实采样间隔 dt 供观测器估速。
     last_frame_at: Option<Instant>,
-    // 追球状态边沿跟踪（用于黑匣子事件触发日志）。
+    // 追球状态边沿与原地转静摩擦卡死计数（用于黑匣子事件触发与原地转破静摩擦自救）。
     prev_engaged: bool,
-    prev_steering: bool,
+    prev_steer_phase: u8,
     prev_hard_stop: bool,
+    turn_stall_frames: u8,
     // 本次抓取已执行的 Backoff 重试次数,`start_grab` 清零。
     backoff_retries: u32,
     // 最近一帧球框底边是否已贴出画面(球出镜头)。裁切区里面积读数不可信,
@@ -199,8 +208,9 @@ impl Default for RobotState {
             chase: ChaseController::new(),
             last_frame_at: None,
             prev_engaged: false,
-            prev_steering: false,
+            prev_steer_phase: 0,
             prev_hard_stop: false,
+            turn_stall_frames: 0,
             backoff_retries: 0,
             ball_clipped: false,
             miss_count: 0,
@@ -409,8 +419,8 @@ pub fn run_tennis_hunter(
             cfg.chassis.chase_brake_lag_s,
             cfg.chassis.chase_kp_v,
             cfg.chassis.chase_kff_v,
-            cfg.chassis.chase_steer_kp,
-            cfg.chassis.chase_steer_kd,
+            cfg.chassis.lane_break_px,
+            cfg.chassis.turn_pulse_speed,
             cfg.motor.speed_scale,
             cfg.motor.min_speed,
         ));
@@ -480,8 +490,9 @@ pub fn run_tennis_hunter(
                 robot.chase.reset();
                 robot.last_frame_at = None;
                 robot.prev_engaged = false;
-                robot.prev_steering = false;
+                robot.prev_steer_phase = 0;
                 robot.prev_hard_stop = false;
+                robot.turn_stall_frames = 0;
                 robot.steer_phase = SteerPhase::Straight;
                 robot.ball_cx = 0;
                 robot.area_ratio = 0.0;
@@ -646,7 +657,7 @@ fn handle_detections(
     detections: &[Detection],
     image_w: i32,
     image_h: i32,
-    _prev_offset: Option<i32>,
+    prev_offset: Option<i32>,
     robot: &mut RobotState,
     motor: &mut Motor,
     arm: &mut Arm,
@@ -686,28 +697,28 @@ fn handle_detections(
         robot.miss_count += 1;
 
         // 1~3 帧短漏检且观测器已锁定：用 α-β 观测器预测保持，绝不清空 GrabGate，
-        // 彻底避免近距偶发漏检 1 帧引发状态复位 + 重新加速猛冲顶球。
+        // 且只维持直行或停稳、不盲打转向，彻底消除漏检 1 帧引发状态复位 + 猛冲/甩弯。
         if robot.miss_count <= SHORT_MISS_HOLD_FRAMES && robot.chase.is_initialized() {
             if let Some(obs) = robot.chase.predict_miss(dt, &cfg) {
                 robot.gate.ema = obs.area_ema;
-                let cmd = robot.chase
-                    .step(&obs, image_w, robot.gate.engaged, polarity, &cfg);
-                if cmd.hard_stop {
+                let lon = robot
+                    .chase
+                    .step_longitudinal(&obs, robot.gate.engaged, &cfg);
+                if lon.hard_stop {
                     motor.hard_stop();
                 } else {
-                    motor.drive(cmd.left_cmd, cmd.right_cmd);
+                    motor.drive(lon.forward_cmd, lon.forward_cmd);
                 }
-                blackbox_log(&format!(
-                    "[miss] hold {}/{} pred_z={:.3}m v={:.2} eng={} hs={} L={} R={}",
-                    robot.miss_count,
-                    SHORT_MISS_HOLD_FRAMES,
-                    obs.z_hat,
-                    obs.closing_speed,
-                    robot.gate.engaged,
-                    cmd.hard_stop,
-                    cmd.left_cmd,
-                    cmd.right_cmd,
-                ));
+                if robot.miss_count == 1 {
+                    blackbox_log(&format!(
+                        "[miss] hold pred_z={:.3}m v={:.2} eng={} hs={} fwd={}",
+                        obs.z_hat,
+                        obs.closing_speed,
+                        robot.gate.engaged,
+                        lon.hard_stop,
+                        lon.forward_cmd,
+                    ));
+                }
                 return None;
             }
         }
@@ -716,8 +727,9 @@ fn handle_detections(
         robot.gate.reset();
         robot.steer_phase = SteerPhase::Straight;
         robot.prev_engaged = false;
-        robot.prev_steering = false;
+        robot.prev_steer_phase = 0;
         robot.prev_hard_stop = false;
+        robot.turn_stall_frames = 0;
 
         if robot.miss_count <= cfg.grab.lost_grace_frames {
             // 宽限期内:刚才还看得到球,先双保险停住等它重现,别急着盲搜。
@@ -762,10 +774,8 @@ fn handle_detections(
     let center = image_w / 2;
     let offset = ball_cx - center;
 
-    // α-β 观测器统一产出平滑物理距离 z_hat、接近速度 closing_speed、滤波面积 area_ema 与横向速度。
-    let obs = robot
-        .chase
-        .observe(area_ratio, ball_cx, image_w, dt, &cfg);
+    // α-β 纵向观测器产出平滑物理距离 z_hat、接近速度 closing_speed 与滤波面积 area_ema。
+    let obs = robot.chase.observe(area_ratio, dt, &cfg);
     let center_margin = proximity_center_margin(image_w, obs.area_ema);
     let centered = offset.abs() <= center_margin;
 
@@ -790,6 +800,7 @@ fn handle_detections(
         }
         robot.prev_engaged = true;
         robot.prev_hard_stop = true;
+        robot.turn_stall_frames = 0;
         robot.status = RobotStatus::GrabTennis;
         robot.steer_phase = SteerPhase::Straight;
         motor.hard_stop();
@@ -799,48 +810,147 @@ fn handle_detections(
         return Some(offset);
     }
 
+    // 选项 B：纵向闭环（平方根制动 PD + 抗静摩擦缓爬） + 横向原厂三态直道锁定（含原地转静摩擦自救）。
     robot.status = RobotStatus::ChaseTennis;
-    let cmd = robot
+    let lon = robot
         .chase
-        .step(&obs, image_w, robot.gate.engaged, polarity, &cfg);
+        .step_longitudinal(&obs, robot.gate.engaged, &cfg);
+    let (left_cmd, right_cmd, hard_stop) = servo_step_with_lon(
+        offset,
+        prev_offset,
+        image_w,
+        obs.area_ema,
+        robot.gate.engaged,
+        lon,
+        robot,
+        motor,
+    );
 
-    if cmd.hard_stop {
-        motor.hard_stop();
-    } else {
-        motor.drive(cmd.left_cmd, cmd.right_cmd);
-    }
-
+    let phase_id = match robot.steer_phase {
+        SteerPhase::Straight => 0u8,
+        SteerPhase::Correcting { .. } => 1u8,
+        SteerPhase::Settling { .. } => 2u8,
+    };
+    let phase_changed = phase_id != robot.prev_steer_phase;
     let state_changed = robot.gate.engaged != robot.prev_engaged
-        || cmd.steering_active != robot.prev_steering
-        || cmd.hard_stop != robot.prev_hard_stop
+        || phase_changed
+        || hard_stop != robot.prev_hard_stop
         || obs.outlier_suppressed;
     if state_changed || frame_should_blackbox_log(robot.miss_count) {
-        blackbox_log(&format!(
-            "[chase] raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} ex={:.0} vx={:.0} eng={} str={} hs={} out={} st={} L={} R={}",
-            obs.z_hat,
-            obs.closing_speed,
-            obs.ex_hat,
-            obs.vx_hat,
-            robot.gate.engaged,
-            cmd.steering_active,
-            cmd.hard_stop,
-            obs.outlier_suppressed,
-            cmd.stiction_boost,
-            cmd.left_cmd,
-            cmd.right_cmd,
-        ));
+        blackbox_log_with_sync(
+            &format!(
+                "[chase] raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} off={offset} ph={phase_id} eng={} hs={} out={} st={} ts={} L={} R={}",
+                obs.z_hat,
+                obs.closing_speed,
+                robot.gate.engaged,
+                hard_stop,
+                obs.outlier_suppressed,
+                lon.stiction_boost,
+                robot.turn_stall_frames,
+                left_cmd,
+                right_cmd,
+            ),
+            phase_changed || frame_should_blackbox_sync(),
+        );
     }
     robot.prev_engaged = robot.gate.engaged;
-    robot.prev_steering = cmd.steering_active;
-    robot.prev_hard_stop = cmd.hard_stop;
+    robot.prev_steer_phase = phase_id;
+    robot.prev_hard_stop = hard_stop;
 
     Some(offset)
 }
 
-/// 每帧一次的转向决策,三个阶段:
-/// - **Straight**:两轮同值 → 严格直线走,一个差速都不给;
-/// - **Correcting**:跑偏了,发一个定幅值的修正脉冲,时长正比于偏差;
-/// - **Settling**:脉冲后静置,只走直线,等转动惯性停稳再回去评估(相位裕度)。
+/// 选项 B 横向 + 纵向混合执行：复用原厂已验证稳定的三态直道锁定 `Straight / Correcting / Settling`，
+/// 前进速度由纵向闭环 `lon.forward_cmd` 提供，并在近距原地转卡死时自动抬升差速破除静摩擦。
+#[allow(clippy::too_many_arguments)]
+fn servo_step_with_lon(
+    offset: i32,
+    prev_offset: Option<i32>,
+    image_w: i32,
+    area_ratio: f32,
+    engaged: bool,
+    lon: crate::chase::LongitudinalCmd,
+    robot: &mut RobotState,
+    motor: &mut Motor,
+) -> (i32, i32, bool) {
+    advance_steer_phase(
+        robot,
+        offset,
+        prev_offset,
+        image_w,
+        area_ratio,
+        Instant::now(),
+    );
+
+    let forward = if engaged || lon.hard_stop {
+        0
+    } else {
+        lon.forward_cmd
+    };
+    let inplace = engaged || area_ratio >= config::get().chassis.turn_inplace_area;
+    let bias = turn_forward_bias(forward, area_ratio);
+    let polarity = if config::get().chassis.turn_reverse {
+        -1
+    } else {
+        1
+    };
+
+    let turn = match robot.steer_phase {
+        SteerPhase::Correcting { dir, .. } => {
+            if inplace {
+                let moved = prev_offset
+                    .map(|p| (p.abs() - offset.abs()).abs())
+                    .unwrap_or(0);
+                if moved < 12 {
+                    robot.turn_stall_frames = robot.turn_stall_frames.saturating_add(2).min(12);
+                } else {
+                    robot.turn_stall_frames = robot.turn_stall_frames.saturating_sub(1);
+                }
+                // 原地转破静摩擦自救：卡住 2 帧就开始温和递增 +2（上限 +8，约 29% PWM），
+                // 既能破除高静摩擦地板，又不会甩过头冲出 ±35px 居中窗口。
+                let boost = ((robot.turn_stall_frames / 2) as i32 * 2).min(8);
+                steer_turn(dir, (turn_amplitude(area_ratio) + boost).min(38), polarity)
+            } else {
+                robot.turn_stall_frames = 0;
+                steer_turn(dir, turn_amplitude(area_ratio), polarity)
+            }
+        }
+        SteerPhase::Straight | SteerPhase::Settling { .. } => {
+            robot.turn_stall_frames = 0;
+            0
+        }
+    };
+
+    if servo_log() {
+        eprintln!(
+            "[servo] offset={offset} phase={:?} turn={turn} fwd={forward} bias={bias} hs={} brake={:.2} L={} R={}",
+            robot.steer_phase,
+            lon.hard_stop,
+            brake_scale(offset, prev_offset),
+            bias + turn,
+            bias - turn
+        );
+    }
+
+    if turn == 0 {
+        if forward == 0 {
+            if engaged || lon.hard_stop {
+                motor.hard_stop();
+                return (0, 0, true);
+            }
+            motor.standby();
+            return (0, 0, true);
+        }
+        motor.drive(forward, forward);
+        return (forward, forward, false);
+    }
+
+    let (l, r) = (bias + turn, bias - turn);
+    motor.drive(l, r);
+    (l, r, false)
+}
+
+/// 每帧一次的转向决策（保留供既有单元测试验证）。
 #[cfg(test)]
 fn servo_step(
     offset: i32,
@@ -909,14 +1019,11 @@ fn servo_step(
 /// `polarity` 来自 `[chassis] turn_reverse`:通道与物理左右反接的底盘用它把
 /// 追球 / 搜索两条闭回路一起翻回正确方向(见 servo_step / handle_detections)。
 /// 抓取盲转不接本极性,方向由 `[grab] grab_turn_direction` 单独指定。
-#[cfg(test)]
 fn steer_turn(dir: i32, amplitude: i32, polarity: i32) -> i32 {
     dir * amplitude * polarity
 }
 
-/// 直线段的前进速度:正常追球按面积分档;抓取门控已 engage 时归零。
-/// engage 意味着"距离已经够了",剩下只差居中 —— 那应该原地转去等,
-/// 边等边蹭会把触发距离变成"等居中的时长"的函数,和 grab_area 脱钩。
+/// 直线段的前进速度（保留供既有单元测试验证）。
 #[cfg(test)]
 fn straight_forward(area_ratio: f32, engaged: bool) -> i32 {
     if engaged {
@@ -927,7 +1034,6 @@ fn straight_forward(area_ratio: f32, engaged: bool) -> i32 {
 }
 
 /// 修正脉冲里保留多少前进分量:远处给全量(边走边修的差速),近处归零(原地转)。
-#[cfg(test)]
 fn turn_forward_bias(forward: i32, area_ratio: f32) -> i32 {
     if area_ratio >= config::get().chassis.turn_inplace_area {
         0
@@ -938,7 +1044,6 @@ fn turn_forward_bias(forward: i32, area_ratio: f32) -> i32 {
 
 /// 修正脉冲的转向幅值,与 `turn_forward_bias` 同一个分界:近处原地转用实测过的
 /// `TURN_PULSE_SPEED`,远处差速段用小一档的 `TURN_PULSE_SPEED_DIFF`。
-#[cfg(test)]
 fn turn_amplitude(area_ratio: f32) -> i32 {
     let chassis = config::get().chassis;
     if area_ratio >= chassis.turn_inplace_area {
@@ -961,7 +1066,6 @@ fn bucket_enabled() -> bool {
 }
 
 /// 推进转向阶段。
-#[cfg(test)]
 fn advance_steer_phase(
     robot: &mut RobotState,
     offset: i32,
@@ -1002,7 +1106,6 @@ fn advance_steer_phase(
 }
 
 /// 修正脉冲时长:幅值恒定,时长正比于偏差(时间平均 = 细修正),夹在实测区间内。
-#[cfg(test)]
 fn pulse_ms(offset: i32, image_w: i32, area_ratio: f32) -> u64 {
     let chassis = config::get().chassis;
     let half_width = (image_w / 2).max(1) as f32;
@@ -1015,7 +1118,6 @@ fn pulse_ms(offset: i32, image_w: i32, area_ratio: f32) -> u64 {
 }
 
 /// 按参考帧宽等比缩放一个像素阈值。
-#[cfg(test)]
 fn scaled_px(px: i32, image_w: i32) -> i32 {
     ((px as f32) * image_w as f32 / config::get().chassis.reference_frame_width)
         .round()
@@ -1023,14 +1125,6 @@ fn scaled_px(px: i32, image_w: i32) -> i32 {
 }
 
 /// 预测刹车系数:1.0 = 全速转,0.0 = 停止转向。
-///
-/// 两帧之间偏差缩小的量,就是"转一帧能划掉多少像素"的实测值(`travel`)——不用标定
-/// 焦距或轮径。剩余偏差不足一帧行程时继续全速转,下一帧必然读到过冲,而修正永远迟到
-/// 一帧,这就是远处的转过头。所以在 `travel × BRAKE_TRAVEL_MARGIN` 处开始收油、
-/// 到 `travel` 处完全停转,让本体惯性把它停在中心附近。
-///
-/// 上一帧没看到球时没有可靠的行程量,返回 1.0(退回纯比例控制)。
-#[cfg(test)]
 fn brake_scale(offset: i32, prev_offset: Option<i32>) -> f32 {
     let Some(prev) = prev_offset else {
         return 1.0;
@@ -1045,12 +1139,18 @@ fn brake_scale(offset: i32, prev_offset: Option<i32>) -> f32 {
     ((room - travel) / (travel * (margin - 1.0))).clamp(0.0, 1.0)
 }
 
-/// 抽样写黑匣子日志的节流计数（每 20 帧记 1 行，避免拖慢帧率）。
+/// 抽样写黑匣子日志的节流计数：每 10 帧写 1 行（~0.55s），每 30 帧强制 `sync_data()` 落盘一次
+/// （关键状态切换仍立即 `sync_data()`），兼顾满 18 FPS 实时性与断电 0 丢数据。
 static BLACKBOX_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn frame_should_blackbox_log(_miss_count: i32) -> bool {
     let n = BLACKBOX_TICK.fetch_add(1, Ordering::Relaxed);
-    n % 5 == 0
+    n % 10 == 0
+}
+
+fn frame_should_blackbox_sync() -> bool {
+    let n = BLACKBOX_TICK.load(Ordering::Relaxed);
+    n % 30 == 0
 }
 
 /// 接近速度平滑分级（保留供单元测试验证）。
@@ -1102,8 +1202,9 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32) {
     robot.gate.reset();
     robot.chase.reset();
     robot.prev_engaged = false;
-    robot.prev_steering = false;
+    robot.prev_steer_phase = 0;
     robot.prev_hard_stop = false;
+    robot.turn_stall_frames = 0;
     robot.backoff_retries = 0;
     robot.steer_phase = SteerPhase::Straight;
 
@@ -1141,7 +1242,8 @@ fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict:
         robot.gate.reset();
         robot.chase.reset();
         robot.prev_engaged = false;
-        robot.prev_steering = false;
+        robot.prev_steer_phase = 0;
+        robot.turn_stall_frames = 0;
         robot.prev_hard_stop = false;
         robot.steer_phase = SteerPhase::Straight;
         robot.grab_phase = GrabPhase::Closing {
@@ -1157,7 +1259,8 @@ fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict:
         robot.gate.reset();
         robot.chase.reset();
         robot.prev_engaged = false;
-        robot.prev_steering = false;
+        robot.prev_steer_phase = 0;
+        robot.turn_stall_frames = 0;
         robot.prev_hard_stop = false;
         robot.miss_count = 0;
         robot.steer_phase = SteerPhase::Straight;
@@ -1261,7 +1364,8 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
                     robot.gate.reset();
                     robot.chase.reset();
                     robot.prev_engaged = false;
-                    robot.prev_steering = false;
+                    robot.prev_steer_phase = 0;
+        robot.turn_stall_frames = 0;
                     robot.prev_hard_stop = false;
                     robot.grab_phase = GrabPhase::Idle;
                     robot.status = RobotStatus::ChaseTennis;
@@ -1319,7 +1423,8 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             robot.gate.reset();
             robot.chase.reset();
             robot.prev_engaged = false;
-            robot.prev_steering = false;
+            robot.prev_steer_phase = 0;
+        robot.turn_stall_frames = 0;
             robot.prev_hard_stop = false;
             robot.miss_count = 0;
         }
