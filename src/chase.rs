@@ -235,25 +235,25 @@ impl ChaseController {
             0.0
         };
 
-        // 预测当前动量滑停终点：仅在具有明显滑行速度（v > 0.025 m/s）且动量会滑入抓球点时
-        // 才提前收油硬停；极低速贴近阶段绝不反复刹停卡死在静摩擦死区里。
+        // 预测当前动量滑停终点：仅在具有明显滑行速度（v > 0.045 m/s）且动量会滑入抓球点时
+        // 才提前收油硬停；既避免 1m 冲刺滑过头顶球，又不因低速微抖在二次重追时反复刹停犹豫。
         let v_pos = v.max(0.0);
         let stop_dist = v_pos * tau_lag + (v_pos * v_pos) / (2.0 * a_brake);
         let z_stop = obs.z_hat - stop_dist;
-        let coast_will_land = dz > 0.0 && z_stop <= z_grab + 0.005 && v_pos > 0.025;
+        let coast_will_land = dz > 0.0 && z_stop <= z_grab + 0.005 && v_pos > 0.045;
 
         let u_fwd_max = (cfg.chassis.chase_speed_far as f32).max(60.0);
         let u_fwd = if engaged || dz <= 0.0 || coast_will_land {
             self.stiction_ff = 0.0;
             0.0
         } else {
-            // 抗静摩擦缓爬：只要未处于横向原地转、还没到抓球点（dz > 0，哪怕只差 3mm）且车几乎没动，
+            // 抗静摩擦缓爬：只要未处于横向原地转、还没到抓球点（dz > 0）且车几乎没动，
             // 温和加力破除地板静摩擦；近距（dz < 3cm）限幅在 15（~17.8% PWM），
-            // 既能破除 16~17% 高静摩擦死区，又绝不会在转完后猛冲顶球。
+            // 既能干脆破除 16~17% 高静摩擦死区，又绝不会在转完后猛冲顶球。
             if !allow_stiction_creep {
                 self.stiction_ff = 0.0;
             } else if v < 0.025 && !obs.predicted {
-                self.stiction_ff = (self.stiction_ff + 1.2).min(13.5);
+                self.stiction_ff = (self.stiction_ff + 1.3).min(13.5);
             } else if v > 0.035 {
                 self.stiction_ff *= 0.45;
                 if self.stiction_ff < 0.2 {

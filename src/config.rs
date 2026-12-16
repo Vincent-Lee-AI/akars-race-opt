@@ -516,6 +516,9 @@ mod tests {
         assert!(cfg.bucket.chase_bucket);
         assert_eq!(cfg.bucket.search_direction, super::BucketSearchDirection::Left);
         assert!(cfg.bucket.backoff_before_home);
+        assert_eq!(cfg.bucket.min_area_fullres, 450);
+        assert_eq!(cfg.bucket.search_speed, 48);
+        assert!((cfg.bucket.area_deposit - 0.65).abs() < 1e-3);
         assert_eq!(cfg.grab.grab_turn_direction, GrabTurnDirection::Left);
         assert!((cfg.arm.servo0_grab - 230.0).abs() < 1e-3);
         assert!((cfg.arm.servo1_ready - 20.0).abs() < 1e-3);
@@ -523,8 +526,9 @@ mod tests {
         assert_eq!(cfg.motor.min_speed, 18);
         assert_eq!(cfg.chassis.center_margin, 60);
         assert!((cfg.chassis.margin_proximity_gain - 1.2).abs() < 1e-3);
-        assert!((cfg.grab.grab_area - 0.36).abs() < 1e-3);
+        assert!((cfg.grab.grab_area - 0.375).abs() < 1e-3);
         assert!((cfg.grab.grab_area_max - 0.52).abs() < 1e-3);
+        assert_eq!(cfg.grab.grab_home_ms, 850);
         assert_eq!(cfg.grab.grab_turn_speed, 30);
         assert_eq!(cfg.grab.grab_turn_ms, 240);
         assert_eq!(cfg.arm.grab_move_time_ms, 1000);

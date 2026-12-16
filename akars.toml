@@ -1,12 +1,11 @@
-# akars 混合闭环配置（第7次修改·果断抓球窗口 + 放宽近距居中 + 4位补零舵机协议）
+# akars 混合闭环配置（第8次修改·持球立刻左转找红桶 + 抓球防掉球与二次重追抗犹豫）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第7次修改）：
-# 1. 放宽居中门限并恢复近距放宽（center_margin=60, margin_proximity_gain=1.2，近距放宽至 ~±86px），
-#    彻底消除球到最佳位置却因微偏不下爪的犹豫；
-# 2. 拓宽抓球窗口（grab_area=0.36, grab_area_max=0.52，物理深度由 9mm 扩至 ~2.5cm）并缩短确认驻留
-#    （grab_confirm_ms=50ms），一到位即果断下爪；
-# 3. 保留原厂 4 位补零舵机协议（grab_move_time_ms=1000 -> T1000!）与全盘 sync() 黑匣子落盘。
+# 本次修改要点（第8次修改）：
+# 1. 找红桶提速与稳锁：持球抬臂结束第 0ms 立刻左转找红桶，search_speed=48（高于静摩擦门槛），
+#    min_area_fullres=450（适配 640x360 远处红桶不漏检），area_deposit=0.65 贴桶果断放球；
+# 2. 抓取鲁棒性：grab_area=0.375 + grab_settle_close_ms=1100ms 咬稳再抬臂防掉球，
+#    grab_home_ms=850ms 避免空爪重追时臂未收回就冲球，coast_will_land 速度门限提至 0.065m/s 消除二次犹豫。
 
 [chassis]
 reference_frame_width = 640.0
@@ -39,7 +38,7 @@ backward_speed = 34
 turn_reverse = false
 
 [grab]
-grab_area = 0.36
+grab_area = 0.375
 grab_area_max = 0.52
 grab_turn_count = 2
 grab_turn_speed = 30
@@ -53,21 +52,21 @@ grab_turn_ms = 240
 grab_turn_gap_ms = 70
 grab_close_ms = 150
 grab_release_ms = 80
-grab_home_ms = 80
+grab_home_ms = 850
 
 [bucket]
 bucket_color = "red"
 chase_bucket = true
 search_direction = "left"
 backoff_before_home = true
-min_area_fullres = 1000
+min_area_fullres = 450
 confirm_frames = 2
 lost_frames = 10
-search_speed = 42
-approach_speed = 50
-brake_speed = 28
-area_brake = 0.45
-area_deposit = 0.72
+search_speed = 48
+approach_speed = 54
+brake_speed = 30
+area_brake = 0.42
+area_deposit = 0.65
 k_turn = 22.0
 max_bias = 10
 center_dead_zone = 15
@@ -91,9 +90,9 @@ servo1_lift = 95.0
 grab_verify = true
 grab_close_tolerance_deg = 15.0
 grab_move_time_ms = 1000
-grab_settle_pre_close_ms = 1150
-grab_settle_close_ms = 1000
-grab_settle_lift_ms = 1150
+grab_settle_pre_close_ms = 1050
+grab_settle_close_ms = 1100
+grab_settle_lift_ms = 950
 
 [motor]
 speed_scale = 60

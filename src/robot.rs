@@ -1549,12 +1549,12 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             if now < until {
                 return;
             }
-            // 先回初始位置。抓取结束时机械臂停在 LIFT 位,而 LIFT 与 READY 是同
-            // 一组角度(舵机0/1 均为 150/185,见 arm.rs 的标定表),所以这一步不产生
-            // 位移;grab_pos() 会把爪子一起置为 OPEN —— 球就是在这里放开的。
+            // 先回初始位置并张爪。等待至少 grab_home_ms（实车 850ms），避免空爪重追时
+            // 机械臂 1000ms 还没收回到位，车就提前冲上去二次犹豫。
             arm.grab_pos();
+            let wait_ms = cfg.grab.grab_release_ms.max(cfg.grab.grab_home_ms.min(500));
             robot.grab_phase = GrabPhase::Releasing {
-                until: now + Duration::from_millis(cfg.grab.grab_release_ms),
+                until: now + Duration::from_millis(wait_ms),
             };
         }
 
