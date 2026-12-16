@@ -1,6 +1,7 @@
 #!/bin/sh
 # 板端开机自启入口（部署至 SD 卡 rootfs 的 /root/run.sh）
 export AKARS_BUCKET_LOG=1
+export AKARS_FILE_LOG=/root/last_run.log
 mkdir -p /run
 if [ -n "${1:-}" ]; then
     set -- "$1"

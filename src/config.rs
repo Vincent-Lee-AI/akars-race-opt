@@ -486,7 +486,9 @@ mod tests {
         assert_eq!(cfg.grab.grab_turn_direction, GrabTurnDirection::Left);
         assert!((cfg.arm.servo0_grab - 230.0).abs() < 1e-3);
         assert!((cfg.arm.servo1_ready - 20.0).abs() < 1e-3);
-        assert_eq!(cfg.motor.speed_scale, 75);
+        assert_eq!(cfg.motor.speed_scale, 65);
+        assert!((cfg.grab.grab_area_max - 0.58).abs() < 1e-3);
+        assert!((cfg.grab.area_filter_alpha - 0.65).abs() < 1e-3);
     }
 
     /// `search_direction` 和 `backoff_before_home` 能正常解析，缺省保持旧行为。
