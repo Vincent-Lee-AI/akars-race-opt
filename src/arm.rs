@@ -37,8 +37,8 @@ pub(crate) const GRAB_CLOSE_TOLERANCE_DEG: f32 = 15.0;
 const CLAW_SERVO_ID: i32 = 2;
 // 读回位置的应答超时(ms)。ZP10S 的 PRAD 是同步应答,正常 <50ms。
 const READ_POSITION_TIMEOUT_MS: u64 = 200;
-// 只读探测舵机端电压指令(#000PRV!)的短超时(ms)，固件不支持时不明显拖慢流程。
-const PROBE_VOLTAGE_TIMEOUT_MS: u64 = 80;
+// 只读探测舵机端电压指令(#000PRV!)的短超时(ms)，仅在抓球前探一次，避免拖慢抬臂→找桶衔接。
+const PROBE_VOLTAGE_TIMEOUT_MS: u64 = 35;
 
 /// 抓取一格之后的判定。
 ///
@@ -127,11 +127,6 @@ impl Arm {
         crate::robot::blackbox_log(&format!(
             "[arm] post_lift p0={:?} p1={:?} p2={:?}",
             post.0, post.1, post.2
-        ));
-        let post_v = self.probe_voltages();
-        crate::robot::blackbox_log(&format!(
-            "[arm] post_lift_volt s0={:?} s1={:?} s2={:?}",
-            post_v.0, post_v.1, post_v.2
         ));
         let verdict = claw_verdict_from_pulse(post.2, &a);
         match verdict {

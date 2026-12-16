@@ -20,8 +20,8 @@ AKARS_CONFIG="${AKARS_CONFIG:-/root/akars.toml}"
 
 # 切换日志目标：计时调试用 /dev/console；正式跑分改 /run/akars.log
 LOG_TARGET="${AKARS_LOG_TARGET:-/dev/console}"
-export AKARS_BUCKET_LOG="${AKARS_BUCKET_LOG:-1}"
-export AKARS_FILE_LOG="${AKARS_FILE_LOG-/root/last_run.log}"
+export AKARS_BUCKET_LOG=1
+export AKARS_FILE_LOG=/root/last_run.log
 
 [ -x "$AKARS_HOME/akars" ] || exit 0
 [ -d /run ] || mkdir -p /run

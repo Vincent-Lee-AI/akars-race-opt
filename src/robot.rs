@@ -42,25 +42,39 @@ static BLACKBOX_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` + `sys_sync()` 刷盘
 /// （关键状态切换或每 30 帧），兼顾满 18 FPS 实时性与断电不丢日志。
 fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
-    let Some(path) = std::env::var_os("AKARS_FILE_LOG") else {
-        return;
+    let path = match std::env::var_os("AKARS_FILE_LOG") {
+        Some(v) => {
+            if v.is_empty() || v == "0" || v == "off" {
+                return;
+            }
+            std::path::PathBuf::from(v)
+        }
+        None => {
+            if cfg!(test) {
+                return;
+            }
+            std::path::PathBuf::from("/root/last_run.log")
+        }
     };
-    if path.is_empty() {
-        return;
-    }
     let _guard = BLACKBOX_MUTEX
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let t_ms = boot_elapsed_ms();
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(file, "[{t_ms:6}ms] {msg}");
-        if sync_now {
-            let _ = file.sync_data();
-            crate::linux::sync_all();
+        Ok(mut file) => {
+            if let Err(err) = writeln!(file, "[{t_ms:6}ms] {msg}") {
+                eprintln!("[blackbox] write failed ({}): {err}", path.display());
+            } else if sync_now {
+                let _ = file.sync_data();
+                crate::linux::sync_all();
+            }
+        }
+        Err(err) => {
+            eprintln!("[blackbox] open failed ({}): {err}", path.display());
         }
     }
 }
@@ -1357,7 +1371,19 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32) {
 /// 分支接管。为假(旧行为):回初始位置 → 原地松爪 → 继续追球。
 ///
 /// 单独抽出来是因为 `arm.grab()` 阻塞约 3.7s(`arm.rs:62-75`),想验证这一段就得绕开它。
+#[cfg(test)]
 fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict: GrabVerdict) {
+    let mut dummy_motor = Motor::mock();
+    finish_grab_with_motor(robot, now, bucket_mode, verdict, &mut dummy_motor);
+}
+
+fn finish_grab_with_motor(
+    robot: &mut RobotState,
+    now: Instant,
+    bucket_mode: bool,
+    verdict: GrabVerdict,
+    motor: &mut Motor,
+) {
     if matches!(verdict, GrabVerdict::Missed { .. }) {
         // 空合:开爪归位后回追球,重新走一轮 追球 → 抓球,不进桶流程。
         eprintln!("[grab] empty claw -> reopen, resume chase instead of the next stage");
@@ -1374,7 +1400,7 @@ fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict:
         return;
     }
     if bucket_mode {
-        // 与桶流程唯一的分岔点:不松爪,夹着球去找桶。
+        // 与桶流程唯一的分岔点:不松爪,立刻左转找红桶。
         eprintln!("[bucket] ball held -> searching for bucket");
         robot.grab_phase = GrabPhase::Idle;
         robot.status = RobotStatus::ChaseTennis;
@@ -1386,7 +1412,7 @@ fn finish_grab(robot: &mut RobotState, now: Instant, bucket_mode: bool, verdict:
         robot.prev_hard_stop = false;
         robot.miss_count = 0;
         robot.steer_phase = SteerPhase::Straight;
-        robot.bucket.start();
+        robot.bucket.start_and_search(motor);
         return;
     }
     robot.grab_phase = GrabPhase::Closing {
@@ -1515,8 +1541,8 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             // arm.grab() 阻塞执行抓取动作，结束时返回抬臂后读回的夹爪判定。
             let verdict = arm.grab();
             blackbox_log(&format!("[arm] grab verdict={verdict:?}"));
-            // 上面两段都是阻塞的,`now` 已过期,收尾计时从当前重新起算。
-            finish_grab(robot, Instant::now(), bucket_mode, verdict);
+            // 上面两段都是阻塞的,`now` 已过期,收尾计时从当前重新起算;持球时立刻起转左转找红桶。
+            finish_grab_with_motor(robot, Instant::now(), bucket_mode, verdict, motor);
         }
 
         GrabPhase::Closing { until } => {

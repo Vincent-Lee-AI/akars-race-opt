@@ -633,6 +633,12 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
 
 // ── 状态机 ────────────────────────────────────────────────────────────────
 
+/// 找桶原地旋转两轮目标速度：`search_direction` 叠加 `[chassis] turn_reverse` 极性镜像。
+fn search_wheels(cfg: &config::BucketConfig, polarity: i32) -> (i32, i32) {
+    let dir = cfg.search_direction.motor_sign() * polarity;
+    (dir * cfg.search_speed, -dir * cfg.search_speed)
+}
+
 /// 放球后的倒退阶段。`then_home = true` 时退开后再收臂，否则退完即结束。
 fn deposit_backoff_phase(ms: u64, now: Instant, then_home: bool) -> Option<BucketPhase> {
     (ms > 0).then(|| BucketPhase::Backoff {
@@ -713,6 +719,20 @@ impl BucketTrack {
             config::get().bucket.bucket_color,
             config::get().bucket.search_direction,
             config::get().bucket.backoff_before_home,
+        ));
+    }
+
+    /// 抓到球抬臂完成后立刻启动左转扫桶：在第 0 毫秒直接下发旋转指令，不等下一帧视觉推理完才起转。
+    pub fn start_and_search(&mut self, motor: &mut Motor) {
+        self.start();
+        let cfg = config::get().bucket;
+        let (l, r) = search_wheels(&cfg, turn_polarity());
+        motor.drive(l, r);
+        crate::robot::blackbox_log(&format!(
+            "[bucket] immediate spin {} L={} R={}",
+            cfg.search_direction.label(),
+            l,
+            r
         ));
     }
 
@@ -887,8 +907,8 @@ impl BucketTrack {
                     Some(r) => {
                         self.confirm += 1;
                         self.lost = 0;
-                        // 确认期内站定不动，别边转边确认。
-                        motor.standby();
+                        // 确认期内立刻刹稳（双保险 STOP+BRAKE），别边转边确认或滑行过头。
+                        motor.hard_stop();
                         if self.confirm >= cfg.confirm_frames {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
@@ -913,8 +933,17 @@ impl BucketTrack {
                         self.confirm = 0;
                         self.lost += 1;
                         // 方向由 `[bucket] search_direction` 指定，并经过 `[chassis] turn_reverse` 极性镜像。
-                        let dir = cfg.search_direction.motor_sign() * turn_polarity();
-                        motor.drive(dir * cfg.search_speed, -dir * cfg.search_speed);
+                        let (l, rr) = search_wheels(&cfg, turn_polarity());
+                        motor.drive(l, rr);
+                        if self.lost == 1 || self.lost % 12 == 0 {
+                            crate::robot::blackbox_log(&format!(
+                                "[bucket] find spin {} lost={} L={} R={}",
+                                cfg.search_direction.label(),
+                                self.lost,
+                                l,
+                                rr
+                            ));
+                        }
                         if bucket_log() {
                             eprintln!(
                                 "[bucket] find: searching {}, lost={}",
@@ -934,10 +963,20 @@ impl BucketTrack {
                         if self.lost > cfg.lost_frames {
                             self.phase = BucketPhase::Find;
                             self.confirm = 0;
-                            motor.standby();
+                            let (l, rr) = search_wheels(&cfg, turn_polarity());
+                            motor.drive(l, rr);
+                            crate::robot::blackbox_log(&format!(
+                                "[bucket] approach lost>{}, resume spin {}",
+                                cfg.lost_frames,
+                                cfg.search_direction.label()
+                            ));
+                        } else if self.lost >= 4 {
+                            // 连续 4 帧没看到桶（可能转偏/擦肩）不等满 10 帧，提前恢复左转扫桶。
+                            let (l, rr) = search_wheels(&cfg, turn_polarity());
+                            motor.drive(l, rr);
                         } else {
-                            // 短暂丢失：站住等它回来，别接着往前冲。
-                            motor.standby();
+                            // 短暂丢失 1~3 帧：刹稳等桶重现，别盲冲。
+                            motor.hard_stop();
                         }
                         if bucket_log() {
                             eprintln!("[bucket] approach: lost {}/{}", self.lost, cfg.lost_frames);
@@ -1550,6 +1589,18 @@ mod tests {
         rig.track.start();
         assert!(rig.track.is_active());
         assert_eq!(rig.track.phase(), BucketPhase::Find);
+    }
+
+    #[test]
+    fn start_and_search_immediately_commands_left_spin() {
+        let mut cfg = config::BucketConfig::default();
+        cfg.search_direction = config::BucketSearchDirection::Left;
+        cfg.search_speed = 48;
+        // 正常极性 (+1): 左轮负、右轮正 = 左转；反接极性 (-1): 镜像。
+        assert_eq!(search_wheels(&cfg, 1), (-48, 48));
+        assert_eq!(search_wheels(&cfg, -1), (48, -48));
+        cfg.search_direction = config::BucketSearchDirection::Right;
+        assert_eq!(search_wheels(&cfg, 1), (48, -48));
     }
 
     #[test]

@@ -9,8 +9,8 @@
 #    - 正式比赛跑分阶段：/run/akars.log（避免 115200 串口同步打印拖慢帧率与启动）
 # 4. 如需关闭 EXT4 黑匣子同步写盘以追求极限启动/帧率，可将 AKARS_FILE_LOG 设为空。
 
-export AKARS_BUCKET_LOG="${AKARS_BUCKET_LOG:-1}"
-export AKARS_FILE_LOG="${AKARS_FILE_LOG-/root/last_run.log}"
+export AKARS_BUCKET_LOG=1
+export AKARS_FILE_LOG=/root/last_run.log
 LOG_TARGET="${AKARS_LOG_TARGET:-/dev/console}"
 
 [ -d /run ] || mkdir -p /run
