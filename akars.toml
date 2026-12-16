@@ -1,11 +1,12 @@
-# akars 混合闭环配置（第8次修改·持球立刻左转找红桶 + 抓球防掉球与二次重追抗犹豫）
+# akars 混合闭环配置（第9次修改·纯正红桶双层过滤 + 消除近距静摩擦死锁 + 实测稳抓甜点窗口）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第8次修改）：
-# 1. 找红桶提速与稳锁：持球抬臂结束第 0ms 立刻左转找红桶，search_speed=48（高于静摩擦门槛），
-#    min_area_fullres=450（适配 640x360 远处红桶不漏检），area_deposit=0.65 贴桶果断放球；
-# 2. 抓取鲁棒性：grab_area=0.375 + grab_settle_close_ms=1100ms 咬稳再抬臂防掉球，
-#    grab_home_ms=850ms 避免空爪重追时臂未收回就冲球，coast_will_land 速度门限提至 0.065m/s 消除二次犹豫。
+# 本次修改要点（第9次修改）：
+# 1. 纯正红塑料桶（31x28cm）双层判据：严控正红 HSV（H∈[350,360]∪[0,12], S≥120, V≥65）+ RGB（R-G≥50,
+#    R-B≥50, B-G≤28 彻底剔除紫红围挡与木/灰地板）+ 远近统一实心度（≥0.48）与长宽比过滤；
+# 2. 消除近距犹豫卡死：移除 chase.rs u_cap=15.0 静摩擦死锁，改用跨视觉延迟脉冲破冰（19% 高静摩擦不卡顿）；
+# 3. 抓球窗口对准实测 3/3 稳抓甜点：grab_area=0.42、grab_area_max=0.58（原 0.375 实测 3/3 空合，
+#    0.47~0.49 实测 3/3 满抓且抬臂 0 掉球），并修复 Backoff 贴边误 Abort。
 
 [chassis]
 reference_frame_width = 640.0
@@ -38,8 +39,8 @@ backward_speed = 34
 turn_reverse = false
 
 [grab]
-grab_area = 0.375
-grab_area_max = 0.52
+grab_area = 0.42
+grab_area_max = 0.58
 grab_turn_count = 2
 grab_turn_speed = 30
 grab_turn_direction = "left"

@@ -526,8 +526,8 @@ mod tests {
         assert_eq!(cfg.motor.min_speed, 18);
         assert_eq!(cfg.chassis.center_margin, 60);
         assert!((cfg.chassis.margin_proximity_gain - 1.2).abs() < 1e-3);
-        assert!((cfg.grab.grab_area - 0.375).abs() < 1e-3);
-        assert!((cfg.grab.grab_area_max - 0.52).abs() < 1e-3);
+        assert!((cfg.grab.grab_area - 0.42).abs() < 1e-3);
+        assert!((cfg.grab.grab_area_max - 0.58).abs() < 1e-3);
         assert_eq!(cfg.grab.grab_home_ms, 850);
         assert_eq!(cfg.grab.grab_turn_speed, 30);
         assert_eq!(cfg.grab.grab_turn_ms, 240);
