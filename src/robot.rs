@@ -20,21 +20,24 @@ pub fn boot_elapsed_ms() -> u128 {
     BOOT_T0.get_or_init(Instant::now).elapsed().as_millis()
 }
 
-/// 输出启动阶段计时打点：仅写 stderr（串口可见），不触发额外的 ext4 sync_data 阻塞。
+/// 输出启动阶段计时打点：同时写 stderr（串口可见）并经黑匣子同步落盘（`sync_data` + `sys_sync()`），
+/// 确保从进程第 1 行到 4 路并行初始化的全部启动计时在直接断电后也能完整保留在 `/root/last_run.log`。
 pub fn boot_stage_log(stage: &str, detail: &str) {
     let ms = boot_elapsed_ms();
-    eprintln!("[boot +{ms:5}ms] {stage}: {detail}");
+    let line = format!("[boot +{ms:5}ms] {stage}: {detail}");
+    eprintln!("{line}");
+    blackbox_log(&line);
 }
 
 /// 轻量黑匣子日志：设置 `AKARS_FILE_LOG=/root/last_run.log` 时，仅在关键状态切换或
-/// 抽样帧追加落盘并立即 `sync_data()` 刷入 ext4（StarryOS 默认无周期 writeback，
-/// 不 sync 直接断电会丢成 0 字节），方便无串口拔卡 100% 复盘。
+/// 抽样帧追加落盘并立即 `sync_data()` + `sys_sync()` 刷入 ext4（StarryOS 默认无周期 writeback，
+/// 且新建文件仅 `fdatasync` 不刷父目录项，必须 `sync()` 才能保证直接断电不丢日志）。
 pub(crate) fn blackbox_log(msg: &str) {
     blackbox_log_with_sync(msg, true);
 }
 
-/// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` 刷盘（关键状态切换或每 15 帧），
-/// 兼顾满 18 FPS 实时性与断电不丢日志。
+/// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` + `sys_sync()` 刷盘
+/// （关键状态切换或每 30 帧），兼顾满 18 FPS 实时性与断电不丢日志。
 fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
     let Some(path) = std::env::var_os("AKARS_FILE_LOG") else {
         return;
@@ -51,6 +54,7 @@ fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
         let _ = writeln!(file, "[{t_ms:6}ms] {msg}");
         if sync_now {
             let _ = file.sync_data();
+            crate::linux::sync_all();
         }
     }
 }
@@ -832,7 +836,6 @@ fn handle_detections(
         }
 
         robot.chase.reset();
-        robot.gate.reset();
         robot.steer_phase = SteerPhase::Straight;
         robot.prev_engaged = false;
         robot.prev_steer_phase = 0;
@@ -840,7 +843,9 @@ fn handle_detections(
         robot.turn_stall_frames = 0;
 
         if robot.miss_count <= cfg.grab.lost_grace_frames {
-            // 宽限期内:刚才还看得到球,先双保险停住等它重现,别急着盲搜。
+            // 宽限期内:刚才还看得到球,先双保险停住等它重现,别急着盲搜;
+            // 若已经进入 engaged（球就在爪子跟前因贴近裁切偶发漏检），保留 gate 状态与驻留计时，
+            // 避免球重现后重新计时导致犹豫不下爪。
             eprintln!(
                 "[detect] missed {}/{} frames, holding",
                 robot.miss_count, cfg.grab.lost_grace_frames
@@ -848,12 +853,13 @@ fn handle_detections(
             motor.hard_stop();
             if robot.miss_count == SHORT_MISS_HOLD_FRAMES + 1 {
                 blackbox_log(&format!(
-                    "[detect] lost hold grace ({}/{})",
-                    robot.miss_count, cfg.grab.lost_grace_frames
+                    "[detect] lost hold grace ({}/{}) engaged={}",
+                    robot.miss_count, cfg.grab.lost_grace_frames, robot.gate.engaged
                 ));
             }
         } else {
-            // 真丢了:朝球最后出现的一侧转,而不是固定方向盲搜。极性与追球
+            // 真丢了才复位门控，朝球最后出现的一侧转,而不是固定方向盲搜。极性与追球
+            robot.gate.reset();
             // 共用 `[chassis] turn_reverse`,保证通道反接的底盘仍朝正确一侧搜索。
             robot.status = RobotStatus::ChaseTennis;
             let last_offset = robot.ball_cx - image_w / 2;

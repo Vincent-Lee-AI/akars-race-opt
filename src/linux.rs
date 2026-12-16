@@ -70,4 +70,12 @@ unsafe extern "C" {
     pub fn tcdrain(fd: c_int) -> c_int;
     pub fn signal(signum: c_int, handler: SignalHandler) -> SignalHandler;
     pub fn memset(s: *mut c_void, c: c_int, n: usize) -> *mut c_void;
+    pub fn sync();
+}
+
+/// 触发全盘同步（在 StarryOS 上走 `sys_sync()`，确保新建日志文件的目录项与数据块同时落盘）。
+pub fn sync_all() {
+    unsafe {
+        sync();
+    }
 }
