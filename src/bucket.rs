@@ -625,10 +625,11 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
 
 // ── 状态机 ────────────────────────────────────────────────────────────────
 
-/// 放球后的倒退时长 → 目的地相。`ms = 0` 表示不退，直接收工（旧行为）。
-fn deposit_backoff_phase(ms: u64, now: Instant) -> Option<BucketPhase> {
+/// 放球后的倒退阶段。`then_home = true` 时退开后再收臂，否则退完即结束。
+fn deposit_backoff_phase(ms: u64, now: Instant, then_home: bool) -> Option<BucketPhase> {
     (ms > 0).then(|| BucketPhase::Backoff {
         until: now + Duration::from_millis(ms),
+        then_home,
     })
 }
 
@@ -664,12 +665,13 @@ pub enum BucketPhase {
     Approaching,
     /// 够近，硬刹 350ms（参考在停车前整段 brake）。
     Braking { until: Instant },
-    /// 已松爪，等舵机走完再把机械臂归位。
+    /// 已松爪，等舵机走完让球落入桶中。
     DepositRelease { until: Instant },
-    /// 机械臂归位中，之后放球尾部结束。
-    DepositHome { until: Instant },
-    /// 归位后倒退一小段，把车头从桶边挪开，然后交还追球。
-    Backoff { until: Instant },
+    /// 机械臂归位中，之后按 `then_backoff` 决定是否再倒车或直接结束。
+    DepositHome { until: Instant, then_backoff: bool },
+    /// 倒退一小段把车头从桶边挪开；`then_home = true` 表示退开后再收臂（防干涉），
+    /// `false` 表示退完即结束放球流程。
+    Backoff { until: Instant, then_home: bool },
 }
 
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
@@ -740,9 +742,19 @@ impl BucketTrack {
         arm: &mut Arm,
         now: Instant,
     ) -> BucketOutcome {
+        self.step_with_config(frame, motor, arm, now, config::get())
+    }
+
+    pub(crate) fn step_with_config(
+        &mut self,
+        frame: FrameView<'_>,
+        motor: &mut Motor,
+        arm: &mut Arm,
+        now: Instant,
+        full_cfg: config::Config,
+    ) -> BucketOutcome {
         let (width, height, planar) = (frame.width, frame.height, frame.planar);
-        // 本帧的桶参数快照（全局配置是 Copy，逐帧取一次即可）。
-        let cfg = config::get().bucket;
+        let cfg = full_cfg.bucket;
         match self.phase {
             BucketPhase::Idle => BucketOutcome::Finished,
 
@@ -768,35 +780,83 @@ impl BucketTrack {
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                arm.grab_pos();
-                self.phase = BucketPhase::DepositHome {
-                    until: now + Duration::from_millis(cfg.home_ms),
-                };
+                if cfg.backoff_before_home {
+                    // 先退离桶壁再收臂，避免机械臂在低位往回收时扫到/勾住桶沿。
+                    match deposit_backoff_phase(cfg.deposit_backoff_ms, now, true) {
+                        Some(phase) => {
+                            if bucket_log() {
+                                eprintln!(
+                                    "[bucket] deposit: ball released -> backing off {}ms before homing arm",
+                                    cfg.deposit_backoff_ms
+                                );
+                            }
+                            self.phase = phase;
+                        }
+                        None => {
+                            arm.grab_pos();
+                            if bucket_log() {
+                                eprintln!("[bucket] deposit: homing arm ({}ms)", cfg.home_ms);
+                            }
+                            self.phase = BucketPhase::DepositHome {
+                                until: now + Duration::from_millis(cfg.home_ms),
+                                then_backoff: false,
+                            };
+                        }
+                    }
+                } else {
+                    arm.grab_pos();
+                    if bucket_log() {
+                        eprintln!("[bucket] deposit: homing arm ({}ms)", cfg.home_ms);
+                    }
+                    self.phase = BucketPhase::DepositHome {
+                        until: now + Duration::from_millis(cfg.home_ms),
+                        then_backoff: cfg.deposit_backoff_ms > 0,
+                    };
+                }
                 BucketOutcome::Busy
             }
 
-            BucketPhase::DepositHome { until } => {
+            BucketPhase::DepositHome {
+                until,
+                then_backoff,
+            } => {
                 motor.standby();
                 if now < until {
                     return BucketOutcome::Busy;
                 }
-                // 球已落进桶,车头还贴着桶壁:先倒一小段再交还追球。不然下一步
-                // “没看到球 → 原地旋转搜索”就在桶鼻子上打转,车身扫过去就蹭上了。
-                match deposit_backoff_phase(cfg.deposit_backoff_ms, now) {
+                if !then_backoff {
+                    return self.finish();
+                }
+                // 球已落进桶且机械臂已归位,车头还贴着桶壁:先倒一小段再交还追球。
+                match deposit_backoff_phase(cfg.deposit_backoff_ms, now, false) {
                     Some(phase) => self.phase = phase,
                     None => return self.finish(),
                 }
                 BucketOutcome::Busy
             }
 
-            BucketPhase::Backoff { until } => {
-                // 只求离开桶:整段保持倒车速度,到点刹车交还追球。按帧定时,
+            BucketPhase::Backoff { until, then_home } => {
+                // 只求离开桶:整段保持倒车速度,到点刹车。按帧定时,
                 // 差一帧的位移无所谓 —— 这里不需要抓球后退脉冲那种“退准”。
                 if now < until {
-                    motor.backward(config::get().chassis.backward_speed);
+                    motor.backward(full_cfg.chassis.backward_speed);
                     return BucketOutcome::Busy;
                 }
                 motor.brake();
+                if then_home {
+                    arm.grab_pos();
+                    if bucket_log() {
+                        eprintln!(
+                            "[bucket] deposit: backed off from bucket -> homing arm ({}ms)",
+                            cfg.home_ms
+                        );
+                    }
+                    self.phase = BucketPhase::DepositHome {
+                        until: now + Duration::from_millis(cfg.home_ms),
+                        then_backoff: false,
+                    };
+                    return BucketOutcome::Busy;
+                }
                 if bucket_log() {
                     eprintln!("[bucket] deposit: backed off, handing back to chase");
                 }
@@ -829,12 +889,15 @@ impl BucketTrack {
                     None => {
                         self.confirm = 0;
                         self.lost += 1;
-                        // 参考固定右转；不按"最后看到的一侧"回摆，因为桶可能从未出现过。
-                        // 轮速过极性镜像后，日志里的"右转"始终指物理右转，与丢球搜索一致。
-                        let p = turn_polarity();
-                        motor.drive(p * cfg.search_speed, -p * cfg.search_speed);
+                        // 方向由 `[bucket] search_direction` 指定，并经过 `[chassis] turn_reverse` 极性镜像。
+                        let dir = cfg.search_direction.motor_sign() * turn_polarity();
+                        motor.drive(dir * cfg.search_speed, -dir * cfg.search_speed);
                         if bucket_log() {
-                            eprintln!("[bucket] find: searching right, lost={}", self.lost);
+                            eprintln!(
+                                "[bucket] find: searching {}, lost={}",
+                                cfg.search_direction.label(),
+                                self.lost
+                            );
                         }
                     }
                 }
@@ -1547,16 +1610,26 @@ mod tests {
 
         // 松爪等够 → 归位。
         rig.step(&bucket_frame(), t2);
-        let BucketPhase::DepositHome { until: t3 } = rig.track.phase() else {
+        let BucketPhase::DepositHome {
+            until: t3,
+            then_backoff,
+        } = rig.track.phase()
+        else {
             panic!("期望 DepositHome,实得 {:?}", rig.track.phase());
         };
+        assert!(then_backoff);
         assert_eq!(t3 - t2, Duration::from_millis(BUCKET_HOME_MS));
 
         // 归位等够 → 倒退一小段(按帧定时,和其它段同一套写法)。
         rig.step(&bucket_frame(), t3);
-        let BucketPhase::Backoff { until: t4 } = rig.track.phase() else {
+        let BucketPhase::Backoff {
+            until: t4,
+            then_home,
+        } = rig.track.phase()
+        else {
             panic!("期望 Backoff,实得 {:?}", rig.track.phase());
         };
+        assert!(!then_home);
         assert_eq!(t4 - t3, Duration::from_millis(BUCKET_DEPOSIT_BACKOFF_MS));
         // 倒退期间还没收工(控制权还在桶流程手里)。
         assert_eq!(
@@ -1571,15 +1644,88 @@ mod tests {
         assert_eq!(rig.track.lost_count(), 0);
     }
 
+    /// `backoff_before_home` 开关：放球后应先倒车离开桶壁再收臂，避免贴桶干涉。
+    #[test]
+    fn backoff_before_home_orders_backoff_before_arm_retract() {
+        let mut cfg = config::Config::default();
+        cfg.bucket.backoff_before_home = true;
+        cfg.bucket.deposit_backoff_ms = 400;
+        cfg.bucket.home_ms = 500;
+
+        let step_cfg = |rig: &mut Rig, frame: &[u8], now: Instant| {
+            rig.track.step_with_config(
+                FrameView {
+                    pixels: frame,
+                    width: 640,
+                    height: 480,
+                    planar: PlanarFormat::I420,
+                },
+                &mut rig.motor,
+                &mut rig.arm,
+                now,
+                cfg,
+            )
+        };
+
+        let mut rig = Rig::new();
+        let now = Instant::now();
+        rig.track.start();
+        let frame = small_bucket_frame();
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            step_cfg(&mut rig, &frame, now);
+        }
+        step_cfg(&mut rig, &bucket_frame(), now);
+        let BucketPhase::Braking { until: t1 } = rig.track.phase() else {
+            panic!("期望 Braking");
+        };
+        step_cfg(&mut rig, &bucket_frame(), t1);
+        let BucketPhase::DepositRelease { until: t2 } = rig.track.phase() else {
+            panic!("期望 DepositRelease");
+        };
+        // 松爪后应直接进入 Backoff(then_home=true)，而不是先 DepositHome。
+        step_cfg(&mut rig, &bucket_frame(), t2);
+        let BucketPhase::Backoff {
+            until: t3,
+            then_home,
+        } = rig.track.phase()
+        else {
+            panic!("期望先 Backoff，实得 {:?}", rig.track.phase());
+        };
+        assert!(then_home);
+        assert_eq!(t3 - t2, Duration::from_millis(400));
+        // 倒车结束后进入 DepositHome(then_backoff=false)。
+        assert_eq!(step_cfg(&mut rig, &bucket_frame(), t3), BucketOutcome::Busy);
+        let BucketPhase::DepositHome {
+            until: t4,
+            then_backoff,
+        } = rig.track.phase()
+        else {
+            panic!("期望倒车后 DepositHome，实得 {:?}", rig.track.phase());
+        };
+        assert!(!then_backoff);
+        assert_eq!(t4 - t3, Duration::from_millis(500));
+        // 归位完成后结束放球流程。
+        assert_eq!(step_cfg(&mut rig, &bucket_frame(), t4), BucketOutcome::Finished);
+        assert!(!rig.track.is_active());
+    }
+
     /// 倒退只是“放球尾部”的一段:`deposit_backoff_ms = 0` 时不排这一段、直接收工。
     #[test]
     fn deposit_backoff_phase_is_skipped_when_zero() {
         let now = Instant::now();
-        assert_eq!(deposit_backoff_phase(0, now), None);
+        assert_eq!(deposit_backoff_phase(0, now, false), None);
         assert_eq!(
-            deposit_backoff_phase(300, now),
+            deposit_backoff_phase(300, now, false),
             Some(BucketPhase::Backoff {
-                until: now + Duration::from_millis(300)
+                until: now + Duration::from_millis(300),
+                then_home: false,
+            })
+        );
+        assert_eq!(
+            deposit_backoff_phase(300, now, true),
+            Some(BucketPhase::Backoff {
+                until: now + Duration::from_millis(300),
+                then_home: true,
             })
         );
         // 缺省是真退,不是 0。

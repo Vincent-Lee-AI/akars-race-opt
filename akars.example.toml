@@ -98,6 +98,8 @@ brake_ms = 350                 # 放球前硬刹时长(墙钟定时,停稳后再
 deposit_ms = 500               # 松爪后等舵机走完,再让机械臂归位
 home_ms = 100                  # 归位后回追球前的等待
 deposit_backoff_ms = 300       # 放完球先倒这一小段再回追球(车头贴着桶,原地旋转会蹭到桶壁);只求退开、不求停准,速度用 [chassis] backward_speed;0 = 不退
+search_direction = "right"     # 找不到桶时的搜索旋转方向:left 左转 / right 右转(初赛红桶在左侧可设为 "left")
+backoff_before_home = false    # true = 放球后先倒车离开桶壁再收臂防干涉;false = 保持旧顺序先收臂再倒车
 
 # ── 电机映射:PWM 缩放与死区下限(ppr/pwm_freq 随 CMD_CONFIG 下发) ──
 [motor]

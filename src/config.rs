@@ -188,6 +188,37 @@ impl Default for GrabConfig {
     }
 }
 
+/// 找桶阶段的原地旋转方向（`left` 逆时针 / `right` 顺时针）。
+///
+/// 默认 `right` 以保持与既有测试和旧配置兼容；当初赛红桶固定位于机器人左侧时，
+/// 可在配置中设为 `left`，抓完球直接左转对准红桶，不必白转大半圈。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BucketSearchDirection {
+    /// 左转搜索（左轮倒、右轮进）。
+    Left,
+    /// 右转搜索（左轮进、右轮倒）。
+    #[default]
+    Right,
+}
+
+impl BucketSearchDirection {
+    /// 轮速符号：左转 `-1`（`drive(-s, s)`），右转 `+1`（`drive(s, -s)`）。
+    pub fn motor_sign(self) -> i32 {
+        match self {
+            Self::Left => -1,
+            Self::Right => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 /// 目标桶色。配置文件里只写颜色名(`bucket_color = "blue"`)。
 ///
 /// 色相窗口、饱和度/亮度下限是实现细节,放在 `bucket.rs` 的预设表里,由本枚举去查表 ——
@@ -251,6 +282,11 @@ pub struct BucketConfig {
     /// 只求退开、不求停准,所以按帧推进即可(不是抓球那个跑满墙钟的后退脉冲)。
     /// 0 = 不退。速度沿用 `[chassis] backward_speed`。
     pub deposit_backoff_ms: u64,
+    /// 找不到桶时的原地搜索方向：`left`（左转）或 `right`（右转，默认）。
+    pub search_direction: BucketSearchDirection,
+    /// 放球后是否先倒车离开桶壁再收回机械臂（`true` = 先倒车再收臂，避免贴桶收臂干涉；
+    /// `false` = 保持旧顺序先收臂再倒车，默认）。
+    pub backoff_before_home: bool,
 }
 
 impl Default for BucketConfig {
@@ -273,6 +309,8 @@ impl Default for BucketConfig {
             deposit_ms: BUCKET_DEPOSIT_MS,
             home_ms: BUCKET_HOME_MS,
             deposit_backoff_ms: BUCKET_DEPOSIT_BACKOFF_MS,
+            search_direction: BucketSearchDirection::default(),
+            backoff_before_home: false,
         }
     }
 }
@@ -435,6 +473,21 @@ pub fn load(path: &Path) -> Config {
 #[cfg(test)]
 mod tests {
     use super::{BucketColor, BucketConfig, Config, GrabTurnDirection, get};
+
+    /// `search_direction` 和 `backoff_before_home` 能正常解析，缺省保持旧行为。
+    #[test]
+    fn bucket_search_direction_and_backoff_before_home_parse() {
+        let def = Config::default().bucket;
+        assert_eq!(def.search_direction, super::BucketSearchDirection::Right);
+        assert!(!def.backoff_before_home);
+
+        let cfg: Config = toml::from_str(
+            "[bucket]\nsearch_direction = \"left\"\nbackoff_before_home = true\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.bucket.search_direction, super::BucketSearchDirection::Left);
+        assert!(cfg.bucket.backoff_before_home);
+    }
 
     /// 缺省字段回退到内置默认,给出的字段生效。
     #[test]
