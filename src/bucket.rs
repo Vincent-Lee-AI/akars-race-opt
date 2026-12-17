@@ -215,12 +215,13 @@ pub fn detect_bucket(
         layout.min_area_chroma(min_area_fullres),
     );
     let sample_count = layout.sample_count().max(1) as f32;
-    // 结合 31×28cm 塑料桶的外形与实心度挑出最佳候选：跳过细长围挡条或低填充率散碎反光。
+    // 结合 31×28cm 塑料桶的外形与实心度挑出最佳候选：
+    // 剔除贯穿全屏宽的围挡/地板横带、沉底扁条、散碎图案与细长反光。
     let best = boxes
         .iter()
         .filter(|b| {
             let area_ratio = b.area as f32 / sample_count;
-            bucket_shape_valid(b, area_ratio)
+            bucket_shape_valid(b, area_ratio, width, height, layout.sx, layout.sy)
         })
         .max_by_key(|b| b.area)?;
 
@@ -246,23 +247,43 @@ pub fn detect_bucket(
     })
 }
 
-/// 31×28cm 实心正红塑料桶的几何外形校验：
-/// - 实心度（填充率 `area / (w*h)`）≥ 0.48：过滤散碎围挡图案、反光边缘和噪点；
-/// - 宽高比按远近分两档：远处（`area < 0.45`，桶完整在画面内，31×28 比值约 0.9~1.6）要求
-///   `w/h ∈ [0.45, 2.50]`；近处（`area ≥ 0.45`，桶贴近时上下边可能局部出画）放宽至 `[0.40, 3.00]`，
-///   既能保住近距锁定，又挡掉贯穿整幅画面的地板横条（如 640×80 比值 8.0）。
-fn bucket_shape_valid(b: &BucketBox, area_ratio: f32) -> bool {
+/// 31×28cm 实心正红塑料桶的强硬几何外形校验（全分辨率 640×360 像素口径）：
+/// - 实心度（填充率 `area / (w*h)`）≥ 0.50：剔除散碎围挡图案、镂空条纹与噪点；
+/// - 紧凑长宽比 `w/h ∈ [0.55, 2.00]`：贴合 31×28cm 桶在远近各距离的真实投影；
+/// - 全屏横带一刀切：在 `area < 0.62`（桶尚未贴脸占满画面）时，凡左右同时贴边
+///   （`x ≤ 8 && x+w ≥ width-8`，如 Run 1 的 `bbox=(0,195,640,165)`）或沉底极扁
+///   （`y+h ≥ height-6 && w > 2.2*h`）的连通域直接剔除。
+fn bucket_shape_valid(
+    b: &BucketBox,
+    area_ratio: f32,
+    full_w: i32,
+    full_h: i32,
+    sx: i32,
+    sy: i32,
+) -> bool {
     let bbox_area = (b.w * b.h).max(1) as f32;
     let fill = b.area as f32 / bbox_area;
-    if fill < 0.48 {
+    if fill < 0.50 {
         return false;
     }
-    let aspect = b.w.max(1) as f32 / b.h.max(1) as f32;
-    if area_ratio >= 0.45 {
-        (0.40..=3.00).contains(&aspect)
-    } else {
-        (0.45..=2.50).contains(&aspect)
+    let x = b.x * sx;
+    let y = b.y * sy;
+    let w = b.w * sx;
+    let h = b.h * sy;
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    let aspect = wf / hf;
+    if !(0.55..=2.00).contains(&aspect) {
+        return false;
     }
+    if area_ratio < 0.62 {
+        let full_width_band = x <= 8 && x + w >= full_w - 8;
+        let bottom_flat_band = y + h >= full_h - 6 && wf > 2.2 * hf;
+        if full_width_band || bottom_flat_band {
+            return false;
+        }
+    }
+    true
 }
 
 /// 统计命中连通域内像素的均值 `(R,G,B)` 与 `(H,S,V)`，供黑匣子 X 射线定位误检源。
@@ -444,12 +465,7 @@ fn build_color_mask(frame: &[u8], width: i32, layout: &ChromaLayout) -> Vec<u8> 
                 continue;
             }
             let (h, s, v) = sample_hsv(frame, w, layout, cx, cy);
-            if preset.matches(h, s, v)
-                && rgb_passes_extra(
-                    config::get().bucket.bucket_color,
-                    hsv_to_approx_rgb(h, s, v),
-                )
-            {
+            if preset.matches(h, s, v) {
                 mask[idx] = 1;
             }
         }
@@ -593,16 +609,17 @@ fn color_preset(color: config::BucketColor) -> ColorPreset {
             min_val: 50,
             guard: ChromaGuard::LowU(120),
         },
-        // 正红塑料桶严格窗口：收窄至 H≥350 或 H≤12，S≥120，V≥65，
-        // 配合 rgb_passes_extra 的 (R-G≥50, R-B≥50, B-G≤28) 精准剔除紫红围挡（B>G）与橙/暖木地板。
+        // 红桶观察态宽窗口（接近原版 race 分支）：H≥340 或 H≤18，S≥85，V≥55，LowV(120) 无损早退；
+        // 不再附加 B-G≤28 限制，避免廉价 USB 相机白平衡偏暖或塑料反光偏品红时误杀真红桶，
+        // 由 bucket_shape_valid 强硬剔除全屏横带/沉底扁条/散碎围挡。
         config::BucketColor::Red => ColorPreset {
             name: "red",
-            hue_min: 350,
-            hue_max: 12,
+            hue_min: 340,
+            hue_max: 18,
             wrap: true,
-            min_sat: 120,
-            min_val: 65,
-            guard: ChromaGuard::LowV(134),
+            min_sat: 85,
+            min_val: 55,
+            guard: ChromaGuard::LowV(120),
         },
         // 绿窗居中于 120:上界 160 把青(180)挡在外面,下界 80 与网球的黄绿(55~70)
         // 留出间隔 —— 手里夹着的那颗球不会被当成桶。
@@ -615,19 +632,6 @@ fn color_preset(color: config::BucketColor) -> ColorPreset {
             min_val: 50,
             guard: ChromaGuard::None,
         },
-    }
-}
-
-/// 颜色专用 RGB 二次判据（第一性原理防紫红/橙木误检）：
-/// - 目标为 `Red` 时，要求 R 通道显著压过 G 与 B（`R-G ≥ 50` 且 `R-B ≥ 50`），
-///   同时蓝通道不得显著高于绿通道（`B-G ≤ 28`），从而彻底挡掉紫红围挡（B 高于 G）与橙木色（G 偏高）。
-fn rgb_passes_extra(color: config::BucketColor, rgb: (u8, u8, u8)) -> bool {
-    match color {
-        config::BucketColor::Red => {
-            let (r, g, b) = (rgb.0 as i32, rgb.1 as i32, rgb.2 as i32);
-            r - g >= 50 && r - b >= 50 && (b - g) <= 28
-        }
-        config::BucketColor::Blue | config::BucketColor::Green => true,
     }
 }
 
@@ -1309,102 +1313,178 @@ mod tests {
         }
     }
 
-    /// 红窗横跨 0/360 接缝，严格收窄为正红 [350..360] ∪ [0..12]（排除紫红 330~345 与橙木 15~30）。
+    /// 红窗横跨 0/360 接缝，观察态放宽为 [340..360] ∪ [0..18]（S≥85, V≥55），
+    /// 兼容低成本 USB 相机白平衡偏暖（H=13~18）或塑料反光轻微偏品红（H=340~349）。
     #[test]
     fn red_window_wraps_across_the_hue_seam() {
         let red = color_preset(config::BucketColor::Red);
         assert!(red.wrap);
-        for h in [350, 355, 359, 0, 6, 12] {
-            assert!(red.matches(h, 255, 255), "正红窗该收下 H={h}");
+        for h in [340, 345, 355, 359, 0, 6, 12, 18] {
+            assert!(red.matches(h, 255, 255), "红桶观察窗该收下 H={h}");
         }
-        for h in [15, 25, 30, 60, 120, 200, 240, 300, 330, 345] {
-            assert!(!red.matches(h, 255, 255), "正红窗不该收非正红 H={h}");
+        for h in [19, 25, 30, 60, 120, 200, 240, 300, 330, 339] {
+            assert!(!red.matches(h, 255, 255), "红桶观察窗不该收非红 H={h}");
         }
-        assert!(!red.matches(0, 100, 255), "低饱和度暖灰反光不该收");
-        assert!(!red.matches(0, 255, 50), "过暗阴影不该收");
+        assert!(!red.matches(0, 84, 255), "低于 S=85 的低饱和暖灰反光不该收");
+        assert!(!red.matches(0, 255, 54), "低于 V=55 的过暗阴影不该收");
+        assert!(red.matches(15, 85, 55), "边界值 H=15,S=85,V=55 应通过");
     }
 
-    /// RGB 真红二次判据：保留正红塑料桶，精准剔除紫红图案围挡（B>G）、橙红/暖木地板与灰地板。
+    /// 取消 B-G≤28 后，白平衡偏暖或带轻微品红反光的正红塑料桶均能通过红窗，
+    /// 同时高色相木地板/灰地板/网球仍被拦截。
     #[test]
-    fn true_red_rgb_filter_rejects_purple_red_barrier_and_wood_floor() {
-        for rgb in [(220, 30, 30), (160, 20, 20), (230, 55, 45), (120, 15, 18)] {
-            let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
-            assert!(
-                color_preset(config::BucketColor::Red).matches(h, s, v)
-                    && rgb_passes_extra(config::BucketColor::Red, rgb),
-                "正红塑料桶 {rgb:?} (H={h},S={s},V={v}) 必须通过"
-            );
-        }
-        // 紫红围挡（B 显著大于 G）、暖木地板/橙色、灰地板、网球全部拒绝。
-        for (label, rgb) in [
-            ("紫红围挡1", (185, 40, 105)),
-            ("紫红围挡2", (170, 35, 85)),
-            ("品红围挡", (200, 45, 145)),
-            ("暖木地板", (180, 120, 70)),
-            ("橙红杂物", (225, 110, 40)),
-            ("灰地板", (150, 145, 140)),
-            ("网球", (210, 190, 40)),
+    fn red_observation_window_keeps_shifted_red_bucket_and_rejects_non_red() {
+        let red = color_preset(config::BucketColor::Red);
+        for rgb in [
+            (220, 30, 30),
+            (160, 20, 20),
+            (230, 55, 45),
+            (170, 50, 72), // 轻微品红反光（B-G=+22, H≈349）
+            (165, 65, 48), // 略偏暖橙（H≈15）
         ] {
             let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
-            let pass = color_preset(config::BucketColor::Red).matches(h, s, v)
-                && rgb_passes_extra(config::BucketColor::Red, rgb);
-            assert!(!pass, "{label} {rgb:?} (H={h},S={s},V={v}) 不应被判成正红桶");
+            assert!(
+                red.matches(h, s, v),
+                "真实色偏红桶 {rgb:?} (H={h},S={s},V={v}) 应通过观察窗"
+            );
+        }
+        for (label, rgb) in [
+            ("暖木地板", (180, 120, 70)),
+            ("灰地板", (150, 145, 140)),
+            ("网球", (210, 190, 40)),
+            ("纯品红", (200, 45, 145)),
+        ] {
+            let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
+            assert!(
+                !red.matches(h, s, v),
+                "{label} {rgb:?} (H={h},S={s},V={v}) 不应被判成红桶"
+            );
         }
     }
 
-    /// 31×28cm 塑料桶几何外形与实心度过滤：放行远近实心桶，拦截长条反光与空心散碎围挡。
+    /// 31×28cm 塑料桶强硬几何外形与实心度过滤（640×360 全分辨率口径）：
+    /// 放行 40~80cm 及贴脸 25cm 实心桶，一刀切死 Run 1 的全屏横带、沉底扁条、细长反光与散碎图案。
     #[test]
     fn bucket_shape_filter_keeps_31x28_bucket_and_rejects_stripes_or_patterns() {
-        let far_bucket = BucketBox {
-            x: 80,
-            y: 100,
-            w: 80,
-            h: 72,
-            area: (80 * 72 * 3) / 4,
-        };
-        assert!(bucket_shape_valid(&far_bucket, 0.12), "远处 31x28 实心桶应通过");
+        // I422: sx=2, sy=1, 640x360
+        for (label, b) in [
+            (
+                "80cm 31x28 桶 (215x194)",
+                BucketBox {
+                    x: 106,
+                    y: 80,
+                    w: 107,
+                    h: 194,
+                    area: (107 * 194 * 3) / 4,
+                },
+            ),
+            (
+                "60cm 31x28 桶 (288x220)",
+                BucketBox {
+                    x: 88,
+                    y: 70,
+                    w: 144,
+                    h: 220,
+                    area: (144 * 220 * 3) / 4,
+                },
+            ),
+            (
+                "40cm 31x28 桶 (430x320)",
+                BucketBox {
+                    x: 52,
+                    y: 20,
+                    w: 215,
+                    h: 320,
+                    area: (215 * 320 * 7) / 10,
+                },
+            ),
+            (
+                "25cm 贴脸放球 (550x360, area>=0.62 允许贴边)",
+                BucketBox {
+                    x: 0,
+                    y: 0,
+                    w: 275,
+                    h: 360,
+                    area: (275 * 360 * 7) / 10,
+                },
+            ),
+        ] {
+            let area = b.area as f32 / (320.0 * 360.0);
+            assert!(
+                bucket_shape_valid(&b, area, 640, 360, 2, 1),
+                "{label} 应通过几何过滤 (area={area:.3})"
+            );
+        }
 
-        let near_bucket = BucketBox {
-            x: 40,
-            y: 120,
-            w: 240,
-            h: 160,
-            area: (240 * 160 * 7) / 10,
-        };
-        assert!(bucket_shape_valid(&near_bucket, 0.55), "近处贴边实心桶应通过");
-
-        let wide_floor_stripe = BucketBox {
-            x: 0,
-            y: 140,
-            w: 320,
-            h: 50,
-            area: 320 * 50,
-        };
-        assert!(
-            !bucket_shape_valid(&wide_floor_stripe, 0.35),
-            "贯穿全宽的横条反光必须拒绝"
-        );
-
-        let tall_pole = BucketBox {
-            x: 150,
-            y: 20,
-            w: 16,
-            h: 180,
-            area: 16 * 180,
-        };
-        assert!(!bucket_shape_valid(&tall_pole, 0.08), "细长竖条必须拒绝");
-
-        let sparse_pattern = BucketBox {
-            x: 60,
-            y: 80,
-            w: 100,
-            h: 100,
-            area: 3000, // fill = 0.30 < 0.48
-        };
-        assert!(
-            !bucket_shape_valid(&sparse_pattern, 0.10),
-            "低实心度散碎图案必须拒绝"
-        );
+        // Run 1 实测误检全屏横带 & 沉底扁条必须全部拒绝。
+        for (label, b) in [
+            (
+                "Run 1 全屏横带 (0,195,640,165)",
+                BucketBox {
+                    x: 0,
+                    y: 195,
+                    w: 320,
+                    h: 165,
+                    area: (320 * 165 * 6) / 10,
+                },
+            ),
+            (
+                "Run 1 全屏横带 (0,121,640,239)",
+                BucketBox {
+                    x: 0,
+                    y: 121,
+                    w: 320,
+                    h: 239,
+                    area: (320 * 239 * 65) / 100,
+                },
+            ),
+            (
+                "Run 1 全屏横带 (0,56,640,304)",
+                BucketBox {
+                    x: 0,
+                    y: 56,
+                    w: 320,
+                    h: 304,
+                    area: (320 * 304 * 48) / 100,
+                },
+            ),
+            (
+                "沉底极扁条 (40,246,560,114, w=4.9h>2.2h)",
+                BucketBox {
+                    x: 20,
+                    y: 246,
+                    w: 280,
+                    h: 114,
+                    area: 280 * 114,
+                },
+            ),
+            (
+                "细长竖条 (300,20,32,180)",
+                BucketBox {
+                    x: 150,
+                    y: 20,
+                    w: 16,
+                    h: 180,
+                    area: 16 * 180,
+                },
+            ),
+            (
+                "低实心度散碎围挡图案 (fill=0.45<0.50)",
+                BucketBox {
+                    x: 60,
+                    y: 80,
+                    w: 100,
+                    h: 100,
+                    area: 4500,
+                },
+            ),
+        ] {
+            let area = b.area as f32 / (320.0 * 360.0);
+            assert!(
+                !bucket_shape_valid(&b, area, 640, 360, 2, 1),
+                "{label} 必须拒绝 (area={area:.3})"
+            );
+        }
     }
 
     /// 无论选哪个颜色，网球（黄绿 H≈55~70）都不许被判成桶 —— 否则追桶循环会把
