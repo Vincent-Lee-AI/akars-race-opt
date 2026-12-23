@@ -26,11 +26,15 @@ use crate::motor::MotorConfig;
 use crate::robot::{
     AREA_FILTER_ALPHA, BACKWARD_SPEED, BRAKE_TRAVEL_MARGIN, CENTER_MARGIN, CHASE_FAR_AREA,
     CHASE_MID_AREA, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CORRECT_SETTLE_MS,
-    GRAB_AREA, GRAB_AREA_MAX, GRAB_BACKOFF_MS, GRAB_CLOSE_MS, GRAB_CONFIRM_MS, GRAB_HOME_MS,
-    GRAB_HYSTERESIS_FRAC, GRAB_RELEASE_MS, GRAB_TURN_COUNT, GRAB_TURN_GAP_MS, GRAB_TURN_MS,
-    GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES, MARGIN_PROXIMITY_GAIN,
-    PROXIMITY_DAMP_MIN, REFERENCE_FRAME_WIDTH, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS,
-    TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF,
+    GRAB_AIM_OFFSET_PX, GRAB_AREA, GRAB_AREA_MAX, GRAB_BACKOFF_MS, GRAB_CLOSE_MS, GRAB_CONFIRM_MS,
+    GRAB_FIRE_MAX_SPEED, GRAB_FIRE_MAX_SWING_PX, GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC,
+    GRAB_RELEASE_MS, GRAB_SETTLE_MS, GRAB_STOP_AREA, GRAB_TURN_COUNT,
+    GRAB_TURN_GAP_MS, GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES,
+    MARGIN_PROXIMITY_GAIN, PIVOT_OFFSET_PX, PIVOT_STALL_BOOST_MAX, PROXIMITY_DAMP_MIN,
+    REFERENCE_FRAME_WIDTH, SCAN_DWELL_MS, SCAN_SPIN_MS, SCAN_SPEED, SCAN_STEPS_PER_TURN,
+    STUCK_BACKOFF_MS, STUCK_TIMEOUT_MS, STUCK_WATCH_Z_M, TURN_INPLACE_AREA,
+    TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
+    TURN_PULSE_SPEED_DIFF,
 };
 use serde::Deserialize;
 use std::path::Path;
@@ -58,6 +62,11 @@ pub struct ChassisConfig {
     pub turn_pulse_min_ms: u64,
     /// 修正脉冲时长上限。
     pub turn_pulse_max_ms: u64,
+    /// 原地转(近距/大方位角对准)脉冲的时长下限。控制帧约 55ms:下限 65ms 的脉冲实际占 2 帧,
+    /// 一次就转过头(标定仿真约 0.13rad ≈ 70px,而车道阈值只有 24px),球在画面里左右摆;
+    /// 取到一帧以内(<55ms)则每个脉冲恰好 1 帧,转角减半,直道/爬行帧也多出一帧。
+    /// 行驶中的差速修正仍用 `turn_pulse_min_ms`。
+    pub turn_pulse_min_inplace_ms: u64,
     /// 脉冲后的静置时长(相位裕度,等转动惯性停稳)。
     pub correct_settle_ms: u64,
     /// 预测刹车的收油余量(以“一帧行程”为单位)。
@@ -108,6 +117,25 @@ pub struct ChassisConfig {
     /// 找桶旋转(接线反接补偿),让同一种补偿一致生效;正常接线保持 false。
     /// 抓取盲转方向由 `[grab] grab_turn_direction` 单独指定,不随本开关走。
     pub turn_reverse: bool,
+    /// 大方位角先原地对准:偏差 ≥ 此像素数(640 宽基准)时,不论远近都用原地转,不边走边修。
+    /// 行驶中的差速修正幅值小,追不上大方位角 —— 车会直冲到球的侧旁再卡住。
+    pub pivot_offset_px: i32,
+    /// 原地转卡死自救的加成上限(cmd 单位):连续几个脉冲都没让偏差变化时逐脉冲 +2。
+    pub pivot_stall_boost_max: i32,
+    /// 近距无进展看门狗的作用范围:等效距离 z_hat(米)低于它才开始计时。
+    pub stuck_watch_z: f32,
+    /// 近距无进展看门狗的时限(毫秒):距离与偏差都没改善持续这么久,就后退重追。
+    pub stuck_timeout_ms: u64,
+    /// 看门狗触发后的后退脉冲时长(毫秒)。
+    pub stuck_backoff_ms: u64,
+    /// 定点扫描搜索("转一拍、停一拍",找球/找桶共用)每拍原地转的时长(ms,按墙钟计)。
+    pub scan_spin_ms: u64,
+    /// 每拍之间停稳看画的最短时长(ms;实际不少于两帧,保证取到清晰帧)。
+    pub scan_dwell_ms: u64,
+    /// 定点扫描每拍的原地转速度。
+    pub scan_speed: i32,
+    /// 转一圈的拍数:找桶的方向记忆按它折算(300ms 一拍约 40°)。
+    pub scan_steps_per_turn: i32,
 }
 
 impl Default for ChassisConfig {
@@ -122,6 +150,7 @@ impl Default for ChassisConfig {
             turn_pulse_gain_ms: TURN_PULSE_GAIN_MS,
             turn_pulse_min_ms: TURN_PULSE_MIN_MS,
             turn_pulse_max_ms: TURN_PULSE_MAX_MS,
+            turn_pulse_min_inplace_ms: TURN_PULSE_MIN_MS,
             correct_settle_ms: CORRECT_SETTLE_MS,
             brake_travel_margin: BRAKE_TRAVEL_MARGIN,
             proximity_damp_min: PROXIMITY_DAMP_MIN,
@@ -145,6 +174,15 @@ impl Default for ChassisConfig {
             idle_speed: IDLE_SPEED,
             backward_speed: BACKWARD_SPEED,
             turn_reverse: false,
+            pivot_offset_px: PIVOT_OFFSET_PX,
+            pivot_stall_boost_max: PIVOT_STALL_BOOST_MAX,
+            stuck_watch_z: STUCK_WATCH_Z_M,
+            stuck_timeout_ms: STUCK_TIMEOUT_MS,
+            stuck_backoff_ms: STUCK_BACKOFF_MS,
+            scan_spin_ms: SCAN_SPIN_MS,
+            scan_dwell_ms: SCAN_DWELL_MS,
+            scan_speed: SCAN_SPEED,
+            scan_steps_per_turn: SCAN_STEPS_PER_TURN,
         }
     }
 }
@@ -170,7 +208,8 @@ pub struct GrabConfig {
     /// “太近了、先后退”的面积阈值,须大于 grab_area;相等时每次抓取起手都会
     /// 先退再复判(退到带内才盲转),实际抓取距离由复判而不是盲退时长决定。
     pub grab_area_max: f32,
-    /// 抓取前盲转微调的次数(补偿爪子偏心)。
+    /// 抓取前盲转微调的次数(补偿爪子偏心);0 = 不盲转。视觉对准之后车再转 θ,
+    /// 爪子就偏离球心约 L·sinθ(实测约 3cm),除非确有装配偏心,否则不应开环转动。
     pub grab_turn_count: i32,
     /// 抓取前盲转微调的速度。
     pub grab_turn_speed: i32,
@@ -197,6 +236,20 @@ pub struct GrabConfig {
     pub grab_release_ms: u64,
     /// 爪子归位后回到追球前的等待时长。
     pub grab_home_ms: u64,
+    /// 触发抓取时允许的最大车速(米/秒):车还在滑行就不下爪,等它停稳再计驻留。
+    /// 滑行中触发的抓取会多滑进 1~4cm,落在"太近"一侧。
+    pub grab_fire_max_speed: f32,
+    /// 对准列偏移(像素,640 宽基准,正值 = 让球停在画面中心右侧这么多像素)。
+    /// 爪子轴线相对相机轴线若有装配偏心,用视觉闭环把球对到爪子的列上,而不是开环盲转。
+    pub grab_aim_offset_px: i32,
+    /// 下爪瞬间允许的最大横向摆动(像素/帧,640 宽基准;≤ 0 关闭)。车还在原地转着的时候球虽然
+    /// 正扫过画面中线,爪子却会跟着车头在闭合的 0.2s 里横扫约 1cm —— 等它摆到头再下爪。
+    pub grab_fire_max_swing_px: i32,
+    /// 门控进入抓球线的面积比,按"预测滑停点"比:再滑 v·τ + v²/2a 之后车会停在这里。
+    /// 加载时夹进 `[grab_area, grab_area_max)`:窗口仍由那两个阈值定义,停车点取窗口内。
+    pub grab_stop_area: f32,
+    /// 进入抓球线后至少等这么久(车真正停住、面积收敛)再决定抓还是退。
+    pub grab_settle_ms: u64,
 }
 
 impl Default for GrabConfig {
@@ -217,6 +270,11 @@ impl Default for GrabConfig {
             grab_close_ms: GRAB_CLOSE_MS,
             grab_release_ms: GRAB_RELEASE_MS,
             grab_home_ms: GRAB_HOME_MS,
+            grab_fire_max_speed: GRAB_FIRE_MAX_SPEED,
+            grab_aim_offset_px: GRAB_AIM_OFFSET_PX,
+            grab_fire_max_swing_px: GRAB_FIRE_MAX_SWING_PX,
+            grab_stop_area: GRAB_STOP_AREA,
+            grab_settle_ms: GRAB_SETTLE_MS,
         }
     }
 }
@@ -307,6 +365,8 @@ pub struct BucketConfig {
     pub center_dead_zone: i32,
     /// 放球前的硬刹时长(ms)。
     pub brake_ms: u64,
+    /// 连续多少帧达到 `area_deposit` 才触发投桶刹车（防单帧误投，默认 1 保持旧测试兼容）。
+    pub deposit_confirm_frames: i32,
     /// 松爪后等舵机走完的时长(ms)。
     pub deposit_ms: u64,
     /// 机械臂归位后、回追球前的等待(ms)。
@@ -339,6 +399,7 @@ impl Default for BucketConfig {
             max_bias: BUCKET_MAX_BIAS,
             center_dead_zone: BUCKET_CENTER_DEAD_ZONE,
             brake_ms: BUCKET_BRAKE_MS,
+            deposit_confirm_frames: 1,
             deposit_ms: BUCKET_DEPOSIT_MS,
             home_ms: BUCKET_HOME_MS,
             deposit_backoff_ms: BUCKET_DEPOSIT_BACKOFF_MS,
@@ -516,28 +577,46 @@ mod tests {
         assert!(cfg.bucket.chase_bucket);
         assert_eq!(cfg.bucket.search_direction, super::BucketSearchDirection::Left);
         assert!(cfg.bucket.backoff_before_home);
-        assert_eq!(cfg.bucket.min_area_fullres, 450);
-        assert_eq!(cfg.bucket.search_speed, 48);
+        assert_eq!(cfg.bucket.min_area_fullres, 3500);
+        assert_eq!(cfg.bucket.search_speed, 32);
+        assert_eq!(cfg.bucket.deposit_confirm_frames, 2);
+        assert_eq!(cfg.bucket.deposit_backoff_ms, 1600);
         assert!((cfg.bucket.area_deposit - 0.65).abs() < 1e-3);
         assert_eq!(cfg.grab.grab_turn_direction, GrabTurnDirection::Left);
         assert!((cfg.arm.servo0_grab - 230.0).abs() < 1e-3);
         assert!((cfg.arm.servo1_ready - 20.0).abs() < 1e-3);
-        assert_eq!(cfg.motor.speed_scale, 60);
+        assert_eq!(cfg.motor.speed_scale, 76);
         assert_eq!(cfg.motor.min_speed, 18);
         assert_eq!(cfg.chassis.center_margin, 60);
         assert!((cfg.chassis.margin_proximity_gain - 1.2).abs() < 1e-3);
         assert!((cfg.grab.grab_area - 0.42).abs() < 1e-3);
-        assert!((cfg.grab.grab_area_max - 0.58).abs() < 1e-3);
-        assert_eq!(cfg.grab.grab_home_ms, 850);
-        assert_eq!(cfg.grab.grab_turn_speed, 30);
-        assert_eq!(cfg.grab.grab_turn_ms, 240);
+        assert!((cfg.grab.grab_area_max - 0.52).abs() < 1e-3);
+        // 第 12 次修改:抓前不盲转、停稳才下爪、大方位角先对准、死锁看门狗兜底。
+        assert_eq!(cfg.grab.grab_turn_count, 0);
+        assert!((cfg.grab.grab_fire_max_speed - 0.04).abs() < 1e-6);
+        assert_eq!(cfg.grab.grab_aim_offset_px, 0);
+        assert_eq!(cfg.chassis.pivot_offset_px, 140);
+        assert_eq!(cfg.chassis.stuck_timeout_ms, 5000);
+        // 近距原地转脉冲恰好 1 帧;车头还在摆时不下爪。
+        assert_eq!(cfg.chassis.turn_pulse_min_inplace_ms, 45);
+        assert_eq!(cfg.grab.grab_fire_max_swing_px, 18);
+        // 第 13 次修改:按预测滑停点停车、停稳再决策;定点扫描 + 找桶方向记忆。
+        assert!((cfg.grab.grab_stop_area - 0.44).abs() < 1e-6);
+        assert_eq!(cfg.grab.grab_settle_ms, 300);
+        assert_eq!(cfg.chassis.scan_spin_ms, 300);
+        assert_eq!(cfg.chassis.scan_dwell_ms, 280);
+        assert_eq!(cfg.chassis.scan_speed, 32);
+        assert_eq!(cfg.chassis.scan_steps_per_turn, 9);
+        assert_eq!(cfg.grab.grab_home_ms, 750);
+        assert_eq!(cfg.grab.grab_turn_speed, 26);
+        assert_eq!(cfg.grab.grab_turn_ms, 180);
         assert_eq!(cfg.arm.grab_move_time_ms, 1000);
-        assert!((cfg.chassis.chase_v_max - 0.62).abs() < 1e-3);
+        assert!((cfg.chassis.chase_v_max - 0.78).abs() < 1e-3);
         assert!((cfg.chassis.chase_brake_decel - 0.28).abs() < 1e-3);
-        assert!((cfg.chassis.chase_brake_lag_s - 0.24).abs() < 1e-3);
-        assert_eq!(cfg.chassis.lane_break_px, 18);
-        assert_eq!(cfg.chassis.turn_pulse_speed, 30);
-        assert_eq!(cfg.chassis.turn_pulse_speed_diff, 14);
+        assert!((cfg.chassis.chase_brake_lag_s - 0.27).abs() < 1e-3);
+        assert_eq!(cfg.chassis.lane_break_px, 24);
+        assert_eq!(cfg.chassis.turn_pulse_speed, 26);
+        assert_eq!(cfg.chassis.turn_pulse_speed_diff, 12);
         assert_eq!(cfg.grab.grab_confirm_ms, 50);
     }
 

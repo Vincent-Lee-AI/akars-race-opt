@@ -49,8 +49,34 @@ pub(crate) fn blackbox_log(msg: &str) {
 /// 串行化多线程（如 4 路并发初始化线程）对 `/root/last_run.log` 的追加写入与全盘 sync。
 static BLACKBOX_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` + `sys_sync()` 刷盘
-/// （关键状态切换或每 30 帧），兼顾满 18 FPS 实时性与断电不丢日志。
+/// 上一次全盘 sync 的时刻(进程毫秒)。`log_sync_due` 用 CAS 认领下一次 sync。
+static BLACKBOX_LAST_SYNC_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 落盘 sync 限频:`sync_now` 的行也要再等满一个间隔(`LOG_SYNC_MIN_MS`,`AKARS_LOG_SYNC_MS`
+/// 可覆盖,0 = 不限频)才真正 sync。每行照常 write 进页缓存;硬断电最多丢最近一个间隔内的
+/// 行,由启动脚本的周期 sync 与定时关机前的 sync 负责刷出去。
+fn log_sync_due(t_ms: u128) -> bool {
+    static INTERVAL_MS: OnceLock<u64> = OnceLock::new();
+    let interval = *INTERVAL_MS.get_or_init(|| {
+        std::env::var("AKARS_LOG_SYNC_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(LOG_SYNC_MIN_MS)
+    });
+    if interval == 0 {
+        return true;
+    }
+    let now = t_ms.min(u64::MAX as u128) as u64;
+    // last == 0 表示本次进程还没 sync 过:开机打点那几行照旧逐行落盘。
+    let last = BLACKBOX_LAST_SYNC_MS.load(Ordering::Relaxed);
+    (last == 0 || now.saturating_sub(last) >= interval)
+        && BLACKBOX_LAST_SYNC_MS
+            .compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+}
+
+/// 追球抽样日志用：仅当 `sync_now=true` 时调用 `sync_data()` + `sync_all()` 刷盘
+/// （关键状态切换或每 30 帧，且受 `log_sync_due` 限频），兼顾满 18 FPS 实时性与断电基本不丢日志。
 fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
     let path = match std::env::var_os("AKARS_FILE_LOG") {
         Some(v) => {
@@ -87,7 +113,7 @@ fn blackbox_log_with_sync(msg: &str, sync_now: bool) {
             let _ = std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0));
             if let Err(err) = file.write_all(line.as_bytes()) {
                 eprintln!("[blackbox] write failed ({}): {err}", path.display());
-            } else if sync_now {
+            } else if sync_now && log_sync_due(t_ms) {
                 let _ = file.sync_data();
                 drop(file);
                 crate::linux::sync_all();
@@ -169,11 +195,11 @@ enum SteerPhase {
 /// “够近且居中”的抓取门控:EMA 压单帧框抖动,滞回防阈值线来回穿越,
 /// 驻留用时间而不是帧数,消除帧率依赖(同一配置应同一距离触发)。
 #[derive(Clone, Copy, Debug, Default)]
-struct GrabGate {
+pub(crate) struct GrabGate {
     /// 滤波后的面积比;`0.0` 表示尚未播下种子,第一次观测直接取当帧值。
     ema: f32,
     /// 滞回状态:`ema ≥ grab_area` 进,`< grab_area − band` 出。
-    engaged: bool,
+    pub(crate) engaged: bool,
     /// 连续满足 `engaged && centered` 的起始时刻;条件断了就清。
     since: Option<Instant>,
 }
@@ -190,30 +216,53 @@ impl GrabGate {
     }
 
     /// 基于外部已滤波面积（如 α-β 观测器输出的 `area_ema`）做滞回 + 驻留判定，
-    /// 避免与观测器叠加产生二次滤波滞后。
+    /// 避免与观测器叠加产生二次滤波滞后。`settled` = 车速已低于 `grab_fire_max_speed`。
     fn step_with_ema(
         &mut self,
         filtered_area: f32,
         centered: bool,
+        settled: bool,
         cfg: &config::Config,
         now: Instant,
     ) -> bool {
         self.ema = filtered_area;
-        self.step(centered, cfg, now)
+        self.step(centered, settled, cfg, now)
+    }
+
+    /// 进入抓球线的面积比:预测滑停面积(见 `grab_hold`)达到它就算"够近"。夹在可抓带
+    /// `[grab_area, grab_area_max]` 内 —— 停车点取窗口中段,窗口本身仍由那两个阈值定义。
+    fn stop_line(cfg: &config::Config) -> f32 {
+        let (lo, hi) = (cfg.grab.grab_area, cfg.grab.grab_area_max);
+        if hi > lo {
+            cfg.grab.grab_stop_area.clamp(lo, lo + 0.9 * (hi - lo))
+        } else {
+            lo
+        }
+    }
+
+    /// 停在了带外偏远处:主动放开门控,让纵向闭环再爬一拍。
+    fn disengage(&mut self) {
+        self.engaged = false;
+        self.since = None;
     }
 
     /// 基于已观测的 ema 做滞回 + 驻留判定,`true` 表示驻留到点可交接抓取。
-    fn step(&mut self, centered: bool, cfg: &config::Config, now: Instant) -> bool {
-        let band = cfg.grab.grab_area * cfg.grab.grab_hysteresis_frac.clamp(0.0, 0.9);
+    /// 驻留只在"够近 && 居中 && 车已停稳"时累计:车还在滑行时面积仍在涨,此刻下爪
+    /// 抓到的是滑行结束后的位置,系统性地偏近。
+    fn step(&mut self, centered: bool, settled: bool, cfg: &config::Config, now: Instant) -> bool {
+        let line = Self::stop_line(cfg);
+        // 退出线挂在可抓带下沿之下:车停在带下沿之外一点点时门控要保持 engage,才能在停稳后
+        // 判出"停短了"并自适应(`grab_hold`);挂在停车线下则会在那里静默脱钩、反复停短。
+        let exit_line = cfg.grab.grab_area * (1.0 - cfg.grab.grab_hysteresis_frac.clamp(0.0, 0.9));
         if self.engaged {
-            if self.ema < cfg.grab.grab_area - band {
+            if self.ema < exit_line {
                 self.engaged = false;
             }
-        } else if self.ema >= cfg.grab.grab_area {
+        } else if self.ema >= line {
             self.engaged = true;
         }
 
-        if self.engaged && centered {
+        if self.engaged && centered && settled {
             let since = *self.since.get_or_insert(now);
             return now.duration_since(since) >= Duration::from_millis(cfg.grab.grab_confirm_ms);
         }
@@ -227,22 +276,173 @@ impl GrabGate {
     }
 }
 
+/// 近距无进展看门狗的状态:自上次取得进展以来的时刻,以及期间的最佳(最小)读数。
+#[derive(Clone, Copy, Debug, Default)]
+struct ProgressWatch {
+    since: Option<Instant>,
+    best_z: f32,
+    best_off: i32,
+    recoveries: u32,
+}
+
+/// 丢球/丢桶后的定点扫描状态("转一拍、停一拍"),找球与找桶共用,见 `SCAN_*` 常量。
+///
+/// 每拍转角与帧率无关,所以"自上次投桶以来净转了几拍"可以当方向记忆:投完球时桶在车
+/// 正后方,找桶时按净转拍数反推桶现在的方位,选转得少的那一侧先扫(`bucket_search_hint`)。
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ScanSearch {
+    /// 扫描转向:+1 左转 / −1 右转;0 = 还没起扫(由调用方按目标最后出现的一侧定)。
+    pub(crate) dir: i32,
+    /// 有值 = 正在停稳看画,值是截止时刻;None = 空闲,下一次 `step` 起转。
+    dwell_until: Option<Instant>,
+    dwell_frames: u8,
+    /// 自上次投桶以来的净转拍数(带符号,左正)。
+    net_steps: i32,
+    /// 投过一次桶之后才为真:只有那时"桶在车正后方"这个起点才成立。
+    anchored: bool,
+    /// 本轮搜索已转拍数(不带符号):满一圈触发挪车。
+    turn_steps: u16,
+    moves: u8,
+}
+
+impl ScanSearch {
+    /// 看到目标了:本轮计数清零,方向与净转拍数留给下一次搜索。
+    pub(crate) fn stop(&mut self) {
+        self.dwell_until = None;
+        self.dwell_frames = 0;
+        self.turn_steps = 0;
+        self.moves = 0;
+    }
+
+    /// 投完球回到追球:车头背着桶,方向记忆从这里重新累计。
+    pub(crate) fn at_bucket(&mut self) {
+        self.net_steps = 0;
+        self.anchored = true;
+    }
+
+    /// 起扫/续扫时先停一拍看清眼前,别先转过去。
+    pub(crate) fn look_first(&mut self, dwell_ms: u64) {
+        self.dwell_until = Some(Instant::now() + Duration::from_millis(dwell_ms));
+        self.dwell_frames = 0;
+    }
+
+    /// 本轮搜索已转的拍数(不带符号)。
+    pub(crate) fn turn_steps(&self) -> u16 {
+        self.turn_steps
+    }
+
+    /// 本轮搜索已挪车的次数。
+    #[cfg(test)]
+    pub(crate) fn moves(&self) -> u8 {
+        self.moves
+    }
+
+    /// 推进一帧。`left_wheels` 是"左转一拍"的两轮指令(右转取相反数);每转满 `move_every`
+    /// 拍调一次 `on_move` 挪车(调用方决定倒车还是前进),挪完同样停稳再看。
+    pub(crate) fn step<F>(
+        &mut self,
+        motor: &mut Motor,
+        now: Instant,
+        cfg: &config::Config,
+        left_wheels: (i32, i32),
+        move_every: u16,
+        mut on_move: F,
+    ) where
+        F: FnMut(&mut Motor, u8),
+    {
+        let dwell_ms = cfg.chassis.scan_dwell_ms.max(1);
+        if let Some(until) = self.dwell_until {
+            motor.hard_stop();
+            self.dwell_frames = self.dwell_frames.saturating_add(1);
+            if now < until || self.dwell_frames < 2 {
+                return;
+            }
+            self.net_steps += self.dir;
+            self.turn_steps += 1;
+            if move_every > 0 && self.turn_steps % move_every == 0 {
+                self.moves = self.moves.saturating_add(1);
+                on_move(motor, self.moves);
+                motor.hard_stop();
+                self.look_first(dwell_ms);
+                return;
+            }
+        }
+        // 起转一拍:墙钟脉冲,转完立刻刹住(脉冲长度不能由帧节奏决定)。
+        let (l, r) = scan_wheels(left_wheels, self.dir);
+        drive_for(motor, l, r, cfg.chassis.scan_spin_ms);
+        motor.hard_stop();
+        self.look_first(dwell_ms);
+    }
+
+    #[cfg(test)]
+    fn is_in_dwell(&self) -> bool {
+        self.dwell_until.is_some()
+    }
+
+    /// 自上次投桶以来的净转拍数(带符号,左正)。
+    #[cfg(test)]
+    pub(crate) fn net_steps(&self) -> i32 {
+        self.net_steps
+    }
+}
+
+/// 扫描一拍的两轮指令:`left_wheels` 是左转,右转取相反数。
+fn scan_wheels(left_wheels: (i32, i32), dir: i32) -> (i32, i32) {
+    let sign = if dir >= 0 { 1 } else { -1 };
+    (left_wheels.0 * sign, left_wheels.1 * sign)
+}
+
+/// 找桶的起扫方向与预计拍数。投完球时桶在车正后方;此后找球净转了 `net_steps` 拍(左正),
+/// 桶现在就在"半圈 − 净转"的方位上 —— 选转得少的那一侧先扫。没投过桶(开机第一次)
+/// 方位未知,返回 `None` 沿用配置方向。
+pub(crate) fn bucket_search_hint(
+    scan: &ScanSearch,
+    steps_per_turn: i32,
+) -> (Option<config::BucketSearchDirection>, u16) {
+    if !scan.anchored || steps_per_turn < 2 {
+        return (None, 0);
+    }
+    let n = scan.net_steps.rem_euclid(steps_per_turn);
+    let half = steps_per_turn / 2;
+    if n <= half {
+        (
+            Some(config::BucketSearchDirection::Left),
+            (half - n) as u16,
+        )
+    } else {
+        (
+            Some(config::BucketSearchDirection::Right),
+            (n - half) as u16,
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
-struct RobotState {
+pub(crate) struct RobotState {
     status: RobotStatus,
     area_ratio: f32,
     ball_cx: i32,
     // “够近且居中”门控(滞回+时间窗),滤波由 α-β 状态观测器统一供给。
-    gate: GrabGate,
+    pub(crate) gate: GrabGate,
     // 双轴闭环追球控制器（α-β 状态观测器 + 纵向平方根制动 PD + 横向微分阻尼 PD）。
-    chase: ChaseController,
+    pub(crate) chase: ChaseController,
     // 上一帧时间戳，用于计算真实采样间隔 dt 供观测器估速。
     last_frame_at: Option<Instant>,
     // 追球状态边沿与原地转静摩擦卡死计数（用于黑匣子事件触发与原地转破静摩擦自救）。
     prev_engaged: bool,
     prev_steer_phase: u8,
     prev_hard_stop: bool,
+    // 原地转"卡死"计数:跨脉冲保持,只在偏差真的变了的时候才衰减 —— 按相位清零会让
+    // 加成永远停在第一档(实测:每个脉冲 1 帧、离开 Correcting 就清零,18 秒原地不动)。
     turn_stall_frames: u8,
+    // 上一个原地转脉冲起点处的偏差,用于逐脉冲比较"转起来了没有"。
+    pivot_ref_offset: Option<i32>,
+    // 上一帧球心相对对准列的偏差,用于"车头还在摆"判定(下爪要等余转停住)。
+    last_hold_offset: Option<i32>,
+    // 追球横向转向斜坡状态（cmd 单位），把阶跃脉冲变为柔和连续过渡，消除左右甩头。
+    smooth_turn: f32,
+    // 丢球搜索软启动计数（0→3 帧平滑起转，避免左右突跳）。
+    search_ramp: u8,
     // 本次抓取已执行的 Backoff 重试次数,`start_grab` 清零。
     backoff_retries: u32,
     // 最近一帧球框底边是否已贴出画面(球出镜头)。裁切区里面积读数不可信,
@@ -254,8 +454,23 @@ struct RobotState {
     steer_phase: SteerPhase,
     // 抓取状态机当前阶段。
     grab_phase: GrabPhase,
+    // 近距无进展看门狗。
+    watch: ProgressWatch,
     // 「抓起来 → 追蓝桶 → 放进桶」流程的状态机。
     bucket: bucket::BucketTrack,
+    // 丢球后的定点扫描(含找桶方向记忆)。
+    pub(crate) scan: ScanSearch,
+    // 最近一帧被采纳的目标球面积比:近距目标连续性判据的"上一帧"。
+    track_area: f32,
+    // 连续被判"切到远处小球"的帧数;超过宽限帧数就承认近球真丢了。
+    switch_frames: i32,
+    // 进入"够近且居中"的第一帧时刻:抓/退的决策要等车从这一刻起真正停住。
+    hold_since: Option<Instant>,
+    // 滤波后的接近速度(m/s),只供 `grab_hold` 算预测滑停点。
+    v_stop: Option<f32>,
+    // 预测滑行距离的缩放(1 = 按制动模型):停短了就减半、停进"太近"就加半。实际滑行随帧率/电量/
+    // 地面变(调试模式 5~8fps 一帧就 0.15~0.2s,比赛模式帧率高一倍),是底盘属性,整场保留。
+    lead_scale: f32,
 }
 
 impl Default for RobotState {
@@ -271,13 +486,61 @@ impl Default for RobotState {
             prev_steer_phase: 0,
             prev_hard_stop: false,
             turn_stall_frames: 0,
+            pivot_ref_offset: None,
+            last_hold_offset: None,
+            smooth_turn: 0.0,
+            search_ramp: 0,
             backoff_retries: 0,
             ball_clipped: false,
             miss_count: 0,
             steer_phase: SteerPhase::Straight,
             grab_phase: GrabPhase::Idle,
+            watch: ProgressWatch::default(),
             bucket: bucket::BucketTrack::default(),
+            scan: ScanSearch::default(),
+            track_area: 0.0,
+            switch_frames: 0,
+            hold_since: None,
+            v_stop: None,
+            lead_scale: 1.0,
         }
+    }
+}
+
+impl RobotState {
+    /// 纵向破冰前馈只在直道帧积累;原地转脉冲帧与静置帧保持不累加(也不清零)。
+    pub(crate) fn steer_allows_creep(&self) -> bool {
+        matches!(self.steer_phase, SteerPhase::Straight)
+    }
+
+    /// 当前转向相位编号(0 直道 / 1 修正脉冲 / 2 静置),供仿真台架打点。
+    #[cfg(test)]
+    pub(crate) fn steer_phase_id(&self) -> u8 {
+        match self.steer_phase {
+            SteerPhase::Straight => 0,
+            SteerPhase::Correcting { .. } => 1,
+            SteerPhase::Settling { .. } => 2,
+        }
+    }
+
+    /// 一次抓取结束、或看门狗判定卡死之后回到追球:清掉门控/转向/观测器这些"这一颗球"的状态,
+    /// 保留底盘属性(学到的近距爬行指令,见 `ChaseController` 的 `creep_cmd`)。
+    pub(crate) fn begin_chase(&mut self) {
+        self.gate.reset();
+        self.chase.reset();
+        self.prev_engaged = false;
+        self.prev_steer_phase = 0;
+        self.prev_hard_stop = false;
+        self.turn_stall_frames = 0;
+        self.pivot_ref_offset = None;
+        self.last_hold_offset = None;
+        self.hold_since = None;
+        self.v_stop = None;
+        self.track_area = 0.0;
+        self.switch_frames = 0;
+        self.smooth_turn = 0.0;
+        self.steer_phase = SteerPhase::Straight;
+        self.watch = ProgressWatch::default();
     }
 }
 
@@ -424,6 +687,71 @@ pub(crate) const IDLE_SPEED: i32 = 20;
 pub(crate) const GRAB_TURN_SPEED: i32 = 18;
 // 太近(≥ GRAB_AREA_MAX)时的后退速度。快一点只是退得更远些,退多了下一轮自己会再靠上来。
 pub(crate) const BACKWARD_SPEED: i32 = 24;
+
+// ── 第12次修改:让"发出的小指令"真的能变成运动 ─────────────────────────────
+// 这台底盘有静摩擦死区:低于起动门限(直行 ≈ 21% PWM、原地转 ≈ 27% PWM,随电池/地面漂移)
+// 的指令产生的位移恰好为零。对这样的执行器,有效的控制原语只有一种:
+// **幅值恒定在门限之上、用时长决定运动量**。下面几个常量都服从这条原则。
+//
+// 大方位角先原地对准(px,640 宽基准):行驶中的差速修正幅值只有十来个 cmd,追不上大
+// 方位角 —— 实测偏差 -240px 时车一路直冲到球侧旁 14cm 处才停下,随后原地死锁。
+pub(crate) const PIVOT_OFFSET_PX: i32 = 140;
+// 原地转卡死自救的加成上限(cmd):脉冲发了、车没动(偏差没变),就逐脉冲 +2,一直加到车动。
+pub(crate) const PIVOT_STALL_BOOST_MAX: i32 = 12;
+// 一个原地转脉冲前后,偏差至少变化这么多像素才算"转起来了"。
+const PIVOT_PROGRESS_PX: i32 = 12;
+// 近距无进展看门狗:z 低于此值、且距离和偏差连续超时都没改善 → 后退重追。
+// 任何基于模型的静摩擦补偿都可能在新地面/低电量下失效,这条是兜底。
+pub(crate) const STUCK_WATCH_Z_M: f32 = 0.30;
+pub(crate) const STUCK_TIMEOUT_MS: u64 = 5000;
+pub(crate) const STUCK_BACKOFF_MS: u64 = 300;
+const STUCK_PROGRESS_Z_M: f32 = 0.008;
+const STUCK_PROGRESS_PX: i32 = 30;
+// 触发抓取允许的最大车速(m/s):车还在滑行就不下爪 —— 滑行会再滑进 1~4cm,落到"太近"一侧
+// (实测面积 ≥0.52 触发的 4 次全部空抓,0.42~0.46 触发的 7 次抓住 5 次)。
+pub(crate) const GRAB_FIRE_MAX_SPEED: f32 = 0.04;
+// 对准列偏移(px,640 宽基准):爪子轴线若相对相机轴线有装配偏心,把球对到爪子那一列。
+pub(crate) const GRAB_AIM_OFFSET_PX: i32 = 0;
+// 下爪瞬间允许的最大横向摆动(px/帧,640 宽基准):原地转的余转还在带着球扫过画面时不下爪。
+// 11cm 处约 45px/cm:18px/帧 ≈ 车头 0.35rad/s,闭合 0.2s 里爪子横扫不到 8mm;YOLO 框心跳 ±8px 以内。
+pub(crate) const GRAB_FIRE_MAX_SWING_PX: i32 = 18;
+
+// ── 第13次修改:停得准、找得到、对正再贴桶(12-19 下午 6 分钟实测)────────────
+// 门控改看"预测滑停点"(见 `grab_hold`):按现在的速度再滑 v·τ + v²/2a 之后会停在的面积比。
+// 实测直接抓落在 0.41~0.51 的 11 次抓住 9 次,后退后落在 0.375/0.407 的两次全部空抓(太远),
+// ≥0.52 太近 —— 可用窗口只有约 1.3cm 宽,所以停车点取窗口中段,而不是贴着一边。
+pub(crate) const GRAB_STOP_AREA: f32 = 0.44;
+// 进入抓球线后至少等这么久(车真正停住、面积收敛)再决定抓还是退。
+pub(crate) const GRAB_SETTLE_MS: u64 = 300;
+// 门控的预测滑停只在车速不超过它时使用(m/s):再快就交给纵向闭环的滑停预测去收油。
+const GATE_LEAD_MAX_SPEED: f32 = 0.08;
+// 预测滑行距离的自适应缩放范围:停短了 ×0.5、停进"太近" ×1.5。实际滑行随帧率/电量/地面变
+// (调试模式 5~8fps 一帧就 0.15~0.2s,比赛模式帧率高一倍),靠这一档在两次停车内自己找平。
+const LEAD_SCALE_MIN: f32 = 0.25;
+const LEAD_SCALE_MAX: f32 = 2.0;
+// 近距目标连续性:上一帧面积比 ≥ 此值(约 0.2m 内)、这一帧骤降到它的 1/4 以下,只可能是
+// 近球漏检时 `best_ball` 切到了远处的小球(12-19 上午逐帧日志:0.40→0.03,观测器以为球退到
+// 0.4m 外,车以满档冲顶近球)。这种帧按近球漏检处理:宽限期内硬停等它重现。
+const TRACK_SWITCH_MIN_AREA: f32 = 0.12;
+const TRACK_SWITCH_DROP_FRAC: f32 = 0.25;
+// 定点扫描搜索("转一拍、停一拍"),找球与找桶共用。连续原地旋转时远处的桶/球淹没在运动
+// 模糊里,车一停识别就正常(实测:离桶 1.2m 连转 5 圈没有一次检出;7 次找球共 71s)。
+// 每拍原地转的时长按墙钟计(与帧率无关),拍间停稳至少这么久且不少于两帧。
+pub(crate) const SCAN_SPIN_MS: u64 = 300;
+pub(crate) const SCAN_DWELL_MS: u64 = 280;
+pub(crate) const SCAN_SPEED: i32 = 32;
+// 转一圈的拍数(300ms 一拍约 40°):找桶的方向记忆按它折算,见 `bucket_search_hint`。
+pub(crate) const SCAN_STEPS_PER_TURN: i32 = 9;
+// 找球每满一圈没见球挪一次车:第一次倒一下(把车头正下方盲区里的球露出来),之后每次前进一段,
+// 越找不到走得越远(每多一轮 +600ms,封顶 3s)。
+const SCAN_REVERSE_MS: u64 = 500;
+const SCAN_ADVANCE_MS: u64 = 1200;
+const SCAN_ADVANCE_STEP_MS: u64 = 600;
+const SCAN_ADVANCE_MAX_MS: u64 = 3000;
+// 黑匣子日志两次全盘 sync 的最小间隔(ms)。StarryOS 上一次全盘 sync 实测 80~110ms,
+// 状态每变一次就 sync 一次会把控制帧从 55ms 拖到 190ms,调试模式下转向脉冲被拉长 3 倍。
+// `AKARS_LOG_SYNC_MS` 可覆盖(0 = 每条都 sync,旧行为)。
+const LOG_SYNC_MIN_MS: u64 = 1000;
 
 pub fn install_signal_handlers() {
     unsafe {
@@ -591,11 +919,21 @@ pub fn run_tennis_hunter_with_boot_pulses(
                 robot.miss_count = 0;
                 robot.gate.reset();
                 robot.chase.reset();
+                // 投完球车头背着桶:找桶方向记忆从这里重新累计,下一次找球重新选起扫方向。
+                robot.scan.stop();
+                robot.scan.at_bucket();
+                robot.scan.dir = 0;
+                robot.track_area = 0.0;
+                robot.switch_frames = 0;
+                robot.hold_since = None;
+                robot.v_stop = None;
                 robot.last_frame_at = None;
                 robot.prev_engaged = false;
                 robot.prev_steer_phase = 0;
                 robot.prev_hard_stop = false;
                 robot.turn_stall_frames = 0;
+                robot.smooth_turn = 0.0;
+                robot.search_ramp = 0;
                 robot.steer_phase = SteerPhase::Straight;
                 robot.ball_cx = 0;
                 robot.area_ratio = 0.0;
@@ -767,6 +1105,34 @@ pub fn run_tennis_hunter_with_boot_pulses(
     }
 
     motor.standby();
+    preserve_frame_log();
+}
+
+/// 逐帧日志(stderr)在内存盘 /run 上,一断电就没了 —— 12-19 下午那轮的逐帧日志因此没留下来,
+/// 停车滑行、目标切换这些只能靠黑匣子反推。调试模式(`AKARS_FILE_LOG` 指向文件)收到退出信号、
+/// 电机复位之后,把它拷到 SD 再走;比赛模式(`off`/未设)不写 SD。
+fn preserve_frame_log() {
+    const SRC: &str = "/run/akars.log";
+    const DST_DIR: &str = "/root";
+    let Ok(file_log) = std::env::var("AKARS_FILE_LOG") else {
+        return;
+    };
+    if file_log.is_empty() || file_log == "off" {
+        return;
+    }
+    match copy_file_synced(SRC, DST_DIR) {
+        Ok(n) => eprintln!("[log] frame log preserved: {n} bytes -> {DST_DIR}/akars.log"),
+        Err(err) => eprintln!("[log] frame log NOT preserved: {err}"),
+    }
+}
+
+/// 把 `src` 整个拷成 `dst_dir`/akars.log 并全盘同步。返回拷贝的字节数。
+fn copy_file_synced(src: &str, dst_dir: &str) -> std::io::Result<u64> {
+    let dst = std::path::Path::new(dst_dir).join("akars.log");
+    std::fs::copy(src, &dst)?;
+    std::fs::File::open(&dst)?.sync_all()?;
+    crate::linux::sync_all();
+    Ok(std::fs::metadata(&dst)?.len())
 }
 
 /// 取 bbox 面积最大的检测当目标球(NMS 后通常只有一个,留多候选容错)。
@@ -793,6 +1159,12 @@ fn ball_bottom_clipped(best: &Detection, image_h: i32) -> bool {
     let touches_bottom = y2 >= image_h as f32 - BOTTOM_CLIP_PX;
     let aspect_squashed = best.bbox.w - best.bbox.h > BOTTOM_CLIP_ASPECT_PX;
     touches_bottom || aspect_squashed
+}
+
+/// 近距目标连续性:上一帧面积比 ≥ 约 0.2m 内、这一帧骤降到它的 1/4 以下 —— 等效距离一帧之内
+/// 翻倍,只可能是近球漏检、`best_ball` 切到了远处的小球(见 `TRACK_SWITCH_*`)。
+fn is_target_switch(prev_area: f32, new_area: f32) -> bool {
+    prev_area >= TRACK_SWITCH_MIN_AREA && new_area < prev_area * TRACK_SWITCH_DROP_FRAC
 }
 
 /// 处理一帧检测,返回这一帧的居中偏差(没看到球时 None)。
@@ -842,7 +1214,21 @@ fn handle_detections(
 
     let polarity = if cfg.chassis.turn_reverse { -1 } else { 1 };
 
-    let Some(best) = best_ball(detections) else {
+    // 近距目标连续性:近球偶尔漏检一两帧时,`best_ball` 会切到视野里远处的小球,等效距离一帧
+    // 之内从 0.11m 跳到 0.37m。观测器信了它就会重新加速冲顶近球(12-19 上午逐帧日志实测)。
+    // 这样的帧当作近球漏检处理;连续超过宽限帧数才承认近球真丢了。
+    let seen = best_ball(detections);
+    let switched = seen.is_some_and(|b| {
+        is_target_switch(robot.track_area, ball_area_ratio(b, image_w, image_h))
+    });
+    robot.switch_frames = if switched { robot.switch_frames + 1 } else { 0 };
+    let best = if switched && robot.switch_frames <= cfg.grab.lost_grace_frames {
+        None
+    } else {
+        seen
+    };
+
+    let Some(best) = best else {
         robot.miss_count += 1;
 
         // 1~3 帧短漏检且观测器已锁定：用 α-β 观测器预测保持，绝不清空 GrabGate，
@@ -885,8 +1271,10 @@ fn handle_detections(
         robot.prev_steer_phase = 0;
         robot.prev_hard_stop = false;
         robot.turn_stall_frames = 0;
+        robot.smooth_turn = 0.0;
 
         if robot.miss_count <= cfg.grab.lost_grace_frames {
+            robot.search_ramp = 0;
             // 宽限期内:刚才还看得到球,先双保险停住等它重现,别急着盲搜;
             // 若已经进入 engaged（球就在爪子跟前因贴近裁切偶发漏检），保留 gate 状态与驻留计时，
             // 避免球重现后重新计时导致犹豫不下爪。
@@ -902,81 +1290,124 @@ fn handle_detections(
                 ));
             }
         } else {
-            // 真丢了才复位门控，朝球最后出现的一侧转,而不是固定方向盲搜。极性与追球
+            // 真丢了才复位门控,定点扫描("转一拍、停一拍",见 `ScanSearch`):连续旋转时远处的球
+            // 淹没在运动模糊里,车停住的那两帧才看得到。起扫方向朝球最后出现的一侧。
             robot.gate.reset();
-            // 共用 `[chassis] turn_reverse`,保证通道反接的底盘仍朝正确一侧搜索。
             robot.status = RobotStatus::ChaseTennis;
+            robot.track_area = 0.0;
+            robot.switch_frames = 0;
+            robot.hold_since = None;
             let last_offset = robot.ball_cx - image_w / 2;
-            let s = cfg.chassis.idle_speed * polarity;
-            if last_offset >= 0 {
-                eprintln!("[detect] ball lost, searching right (last seen right)");
-                motor.drive(s, -s);
-            } else {
-                eprintln!("[detect] ball lost, searching left (last seen left)");
-                motor.drive(-s, s);
-            }
+            // 起扫方向朝球最后出现的一侧。
+            robot.scan.dir = if last_offset >= 0 { -1 } else { 1 };
             if robot.miss_count == cfg.grab.lost_grace_frames + 1 {
+                // 宽限期内车一直刹着,已经是停稳的:停稳"至少两帧"这一条就保证了先看清眼前。
+                robot.scan.look_first(0);
+                let side = if robot.scan.dir >= 0 { "left" } else { "right" };
+                eprintln!("[detect] ball lost, scanning {side} (last seen {side})");
                 blackbox_log(&format!(
-                    "[detect] ball lost -> search {} (last_cx={})",
-                    if last_offset >= 0 { "right" } else { "left" },
-                    robot.ball_cx
+                    "[detect] ball lost -> scan {} (last_cx={})",
+                    side, robot.ball_cx
                 ));
             }
+            // 每满一圈没见球挪一次车:第一次倒一下(把车头正下方盲区里的球露出来),之后前进一段。
+            let s = cfg.chassis.scan_speed.max(20) * polarity;
+            let back = -cfg.chassis.backward_speed.max(20);
+            let fwd = cfg.chassis.scan_speed.max(20);
+            let per_turn = cfg.chassis.scan_steps_per_turn.max(2) as u16;
+            robot.scan.step(motor, now, &cfg, (-s, s), per_turn, |m, n| {
+                let (wheels, ms, what) = if n == 1 {
+                    (back, SCAN_REVERSE_MS, "reverse")
+                } else {
+                    // 越找不到走得越远:远处的球要靠近了才看得见。
+                    let ms = (SCAN_ADVANCE_MS + SCAN_ADVANCE_STEP_MS * u64::from(n - 2))
+                        .min(SCAN_ADVANCE_MAX_MS);
+                    (fwd, ms, "advance")
+                };
+                blackbox_log(&format!(
+                    "[scan] ball not seen after a full turn -> {what} {ms}ms (#{n})"
+                ));
+                drive_for(m, wheels, wheels, ms);
+            });
         }
         return None;
     };
     robot.miss_count = 0;
+    robot.search_ramp = 0;
+    robot.scan.stop();
+    robot.switch_frames = 0;
 
     let area_ratio = ball_area_ratio(best, image_w, image_h);
+    robot.track_area = area_ratio;
     let ball_cx = best.bbox.x as i32;
-    let center = image_w / 2;
-    let offset = ball_cx - center;
 
     // α-β 纵向观测器产出平滑物理距离 z_hat、接近速度 closing_speed 与滤波面积 area_ema。
     let obs = robot.chase.observe(area_ratio, dt, &cfg);
-    let center_margin = proximity_center_margin(image_w, obs.area_ema);
-    let centered = offset.abs() <= center_margin;
+    // "够近且居中"的驻留判定:居中 = 球在对准列 ± 近距死区内;车停稳才计驻留。
+    let first_hold = !robot.prev_engaged || !robot.prev_hard_stop;
+    let hold = grab_hold(robot, &obs, ball_cx, image_w, now, &cfg);
 
     robot.area_ratio = area_ratio;
     robot.ball_cx = ball_cx;
 
     eprintln!(
-        "[detect] area={area_ratio:.3} ema={:.3} z={:.3}m v={:.2}m/s cx={ball_cx} conf={:.3} engaged={} centered={centered}",
-        obs.area_ema, obs.z_hat, obs.closing_speed, best.score, robot.gate.engaged
+        "[detect] area={area_ratio:.3} ema={:.3} z={:.3}m v={:.2}m/s cx={ball_cx} conf={:.3} engaged={} centered={} settled={}",
+        obs.area_ema,
+        obs.z_hat,
+        obs.closing_speed,
+        best.score,
+        robot.gate.engaged,
+        hold.centered,
+        hold.settled
     );
 
     // 确认驻留:时间窗到点才交接抓取状态机。驻留期间双保险硬停车（STOP+BRAKE）。
-    let fired = robot
-        .gate
-        .step_with_ema(obs.area_ema, centered, &cfg, now);
-    if robot.gate.engaged && centered {
-        if !robot.prev_engaged || !robot.prev_hard_stop {
+    if robot.gate.engaged && hold.centered {
+        if first_hold {
             blackbox_log(&format!(
-                "[gate] dwell raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} -> hard_stop",
-                obs.z_hat, obs.closing_speed
+                "[gate] dwell raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} settled={} -> hard_stop",
+                obs.z_hat, obs.closing_speed, hold.settled
             ));
         }
-        robot.prev_engaged = true;
-        robot.prev_hard_stop = true;
-        robot.turn_stall_frames = 0;
-        robot.status = RobotStatus::GrabTennis;
-        robot.steer_phase = SteerPhase::Straight;
         motor.hard_stop();
-        if fired {
-            start_grab(robot, robot.gate.ema);
+        if hold.short {
+            blackbox_log(&format!(
+                "[gate] stopped short ema={:.3} raw={area_ratio:.3} -> creep",
+                obs.area_ema
+            ));
         }
-        return Some(offset);
+        if hold.fired {
+            // 太近判据同时看当帧原始面积:ema 有滞后,冲得快时 ema 还在带内、raw 已经贴脸。
+            start_grab(robot, obs.area_ema.max(area_ratio));
+        }
+        return Some(hold.offset);
+    }
+
+    // 近距无进展兜底:指令一直在发、车却没在逼近 → 后退重追,而不是原地耗到比赛结束。
+    if stuck_watch_check(robot, &obs, hold.offset, now, &cfg) {
+        blackbox_log(&format!(
+            "[stuck] no progress {}ms z={:.3}m off={} -> back off {}ms and re-approach (#{})",
+            cfg.chassis.stuck_timeout_ms,
+            obs.z_hat,
+            hold.offset,
+            cfg.chassis.stuck_backoff_ms,
+            robot.watch.recoveries
+        ));
+        let speed = -cfg.chassis.backward_speed;
+        drive_for(motor, speed, speed, cfg.chassis.stuck_backoff_ms);
+        motor.hard_stop();
+        return None;
     }
 
     // 选项 B：纵向闭环（平方根制动 PD + 抗静摩擦缓爬） + 横向原厂三态直道锁定（含原地转静摩擦自救）。
     // 原地转向纠偏期间（ph=1/2）禁止纵向静摩擦积分器累加，避免转完后突然前冲。
     robot.status = RobotStatus::ChaseTennis;
-    let allow_stiction_creep = matches!(robot.steer_phase, SteerPhase::Straight);
+    let allow_stiction_creep = robot.steer_allows_creep();
     let lon = robot
         .chase
         .step_longitudinal(&obs, robot.gate.engaged, allow_stiction_creep, &cfg);
     let (left_cmd, right_cmd, hard_stop) = servo_step_with_lon(
-        offset,
+        hold.offset,
         prev_offset,
         image_w,
         obs.area_ema,
@@ -985,6 +1416,7 @@ fn handle_detections(
         robot,
         motor,
     );
+    let offset = hold.offset;
 
     let phase_id = match robot.steer_phase {
         SteerPhase::Straight => 0u8,
@@ -999,7 +1431,7 @@ fn handle_detections(
     if state_changed || frame_should_blackbox_log(robot.miss_count) {
         blackbox_log_with_sync(
             &format!(
-                "[chase] raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} off={offset} ph={phase_id} eng={} hs={} out={} st={} ts={} L={} R={}",
+                "[chase] raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} off={offset} ph={phase_id} eng={} hs={} out={} st={} ts={} cr={} L={} R={}",
                 obs.z_hat,
                 obs.closing_speed,
                 robot.gate.engaged,
@@ -1007,6 +1439,7 @@ fn handle_detections(
                 obs.outlier_suppressed,
                 lon.stiction_boost,
                 robot.turn_stall_frames,
+                robot.chase.creep_cmd(),
                 left_cmd,
                 right_cmd,
             ),
@@ -1021,7 +1454,7 @@ fn handle_detections(
 }
 
 /// 选项 B 横向 + 纵向混合执行：复用原厂已验证稳定的三态直道锁定 `Straight / Correcting / Settling`，
-/// 前进速度由纵向闭环 `lon.forward_cmd` 提供，并在近距原地转卡死时自动抬升差速破除静摩擦。
+/// 前进速度由纵向闭环 `lon.forward_cmd` 提供；原地转脉冲幅值在静摩擦门限之上，卡死加成跨脉冲累计。
 #[allow(clippy::too_many_arguments)]
 fn servo_step_with_lon(
     offset: i32,
@@ -1033,51 +1466,137 @@ fn servo_step_with_lon(
     robot: &mut RobotState,
     motor: &mut Motor,
 ) -> (i32, i32, bool) {
-    advance_steer_phase(
+    let cfg = config::get();
+    let (l, r, hard_stop) = steer_decision(
         robot,
         offset,
         prev_offset,
         image_w,
         area_ratio,
+        engaged,
+        lon,
         Instant::now(),
+        &cfg,
+    );
+    if hard_stop {
+        // 需要停住的三种情况:已够近、纵向要求硬停、大方位角正在原地对准。
+        if engaged || lon.hard_stop || aim_first(offset, image_w, &cfg.chassis) {
+            motor.hard_stop();
+        } else {
+            motor.standby();
+        }
+    } else {
+        motor.drive(l, r);
+    }
+    (l, r, hard_stop)
+}
+
+/// 转向 + 纵向的合成决策(不碰硬件):返回 `(左轮, 右轮, 是否应停住)`。
+///
+/// `chase.rs` 的仿真台架直接调用它 —— 被仿真的就是实车跑的这一份逻辑。此前台架自己抄了一份
+/// 简化版(没有斜坡限速、卡死加成按相位清零),第 11 次修改引入的死锁因此在仿真里测不出来。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn steer_decision(
+    robot: &mut RobotState,
+    offset: i32,
+    prev_offset: Option<i32>,
+    image_w: i32,
+    area_ratio: f32,
+    engaged: bool,
+    lon: crate::chase::LongitudinalCmd,
+    now: Instant,
+    cfg: &config::Config,
+) -> (i32, i32, bool) {
+    advance_steer_phase_in(
+        robot,
+        offset,
+        prev_offset,
+        image_w,
+        area_ratio,
+        now,
+        &cfg.chassis,
     );
 
-    let forward = if engaged || lon.hard_stop {
+    // 大方位角先原地转对准:对准期间不给前进分量(脉冲之间的静置/直道帧也不给),车停下来转。
+    let aiming = aim_first(offset, image_w, &cfg.chassis);
+    let forward = if engaged || lon.hard_stop || aiming {
         0
     } else {
         lon.forward_cmd
     };
-    let inplace = engaged || area_ratio >= config::get().chassis.turn_inplace_area;
-    let bias = turn_forward_bias(forward, area_ratio);
-    let polarity = if config::get().chassis.turn_reverse {
+    // 原地转的三种情形:已够近;球已近到"边走边修"会拿前进量去顶球;方位角大到行驶修正
+    // 追不上(差速幅值只有十来个 cmd)—— 这时先把车头转过去,再走直线。
+    let inplace = engaged || area_ratio >= cfg.chassis.turn_inplace_area || aiming;
+    // 原地转脉冲不带前进分量(两轮等幅反向);行驶修正保留前进分量(差速)。
+    let bias = if inplace { 0 } else { forward };
+    // 全局转向极性:`[chassis] turn_reverse` 置 true 时镜像左右,追球/搜索/追桶共用。
+    let polarity = if cfg.chassis.turn_reverse {
         -1
     } else {
         1
     };
 
-    let turn = match robot.steer_phase {
+    let target_turn = match robot.steer_phase {
         SteerPhase::Correcting { dir, .. } => {
             if inplace {
-                let moved = prev_offset
-                    .map(|p| (p.abs() - offset.abs()).abs())
-                    .unwrap_or(0);
-                if moved < 12 {
-                    robot.turn_stall_frames = robot.turn_stall_frames.saturating_add(2).min(12);
-                } else {
-                    robot.turn_stall_frames = robot.turn_stall_frames.saturating_sub(1);
+                // 原地转:幅值恒定在静摩擦门限之上,运动量由脉冲时长决定。
+                // 卡死加成跨脉冲累计:只在偏差真的变了(逐脉冲比较起点偏差)时衰减。
+                // 加成是"这辆车今天从这个地面起步需要多少驱动"的估计,属于底盘而不属于相位。
+                if robot.prev_steer_phase != 1 {
+                    // 首个脉冲没有参照,不记卡死;之后逐脉冲比较起点偏差,变了才算转起来了。
+                    if let Some(reference) = robot.pivot_ref_offset {
+                        if (reference - offset).abs() >= PIVOT_PROGRESS_PX {
+                            robot.turn_stall_frames = robot.turn_stall_frames.saturating_sub(2);
+                        } else {
+                            robot.turn_stall_frames = robot.turn_stall_frames.saturating_add(2);
+                        }
+                    }
+                    robot.pivot_ref_offset = Some(offset);
+                } else if let Some(prev) = prev_offset {
+                    // 脉冲进行中偏差已在变化:已经转起来了,撤掉加成。
+                    if (prev.abs() - offset.abs()).abs() >= PIVOT_PROGRESS_PX {
+                        robot.turn_stall_frames = robot.turn_stall_frames.saturating_sub(2);
+                    }
                 }
-                // 原地转破静摩擦自救：卡住 2 帧就开始温和递增 +2（上限 +8，约 29% PWM），
-                // 既能破除高静摩擦地板，又不会甩过头冲出 ±35px 居中窗口。
-                let boost = ((robot.turn_stall_frames / 2) as i32 * 2).min(8);
-                steer_turn(dir, (turn_amplitude(area_ratio) + boost).min(38), polarity)
+                let boost = ((robot.turn_stall_frames / 2) as i32 * 2)
+                    .min(cfg.chassis.pivot_stall_boost_max.max(0));
+                steer_turn(dir, cfg.chassis.turn_pulse_speed + boost, polarity)
             } else {
                 robot.turn_stall_frames = 0;
-                steer_turn(dir, turn_amplitude(area_ratio), polarity)
+                steer_turn(
+                    dir,
+                    smooth_turn_amplitude(offset, image_w, area_ratio, &cfg.chassis),
+                    polarity,
+                )
             }
         }
-        SteerPhase::Straight | SteerPhase::Settling { .. } => {
-            robot.turn_stall_frames = 0;
+        // 直道/静置不清 turn_stall_frames:球偏离车道时相位每 3 帧就循环一圈,
+        // 按相位清零等于每个脉冲都从零加起,加成永远到不了能让车动的那一档。
+        SteerPhase::Straight | SteerPhase::Settling { .. } => 0,
+    };
+
+    let turn = if target_turn == 0 {
+        robot.smooth_turn = 0.0;
+        0
+    } else if inplace {
+        // 原地转幅值一步到位。斜坡从 0 每帧 +7 地爬,1~2 帧的短脉冲就永远停在第一档
+        // (≈17% PWM,低于原地转的起动门限)—— "柔和"在这里的实际含义是"不动"。
+        robot.smooth_turn = target_turn as f32;
+        target_turn
+    } else {
+        // 行驶中的差速修正保留斜率限制:起转或反向切向时按 ±7~10 cmd/帧平顺过渡,左右更柔和稳准。
+        let target = target_turn as f32;
+        let step = if target.signum() != robot.smooth_turn.signum() && robot.smooth_turn.abs() > 0.5 {
+            10.0
+        } else {
+            7.0
+        };
+        robot.smooth_turn += (target - robot.smooth_turn).clamp(-step, step);
+        if robot.smooth_turn.abs() < 0.5 {
+            robot.smooth_turn = 0.0;
             0
+        } else {
+            robot.smooth_turn.round() as i32
         }
     };
 
@@ -1086,28 +1605,185 @@ fn servo_step_with_lon(
             "[servo] offset={offset} phase={:?} turn={turn} fwd={forward} bias={bias} hs={} brake={:.2} L={} R={}",
             robot.steer_phase,
             lon.hard_stop,
-            brake_scale(offset, prev_offset),
+            brake_scale_in(offset, prev_offset, &cfg.chassis),
             bias + turn,
             bias - turn
         );
     }
 
+    // 记下本帧相位,供下一个脉冲起点判断"上一个脉冲让偏差变了没有"。
+    robot.prev_steer_phase = match robot.steer_phase {
+        SteerPhase::Straight => 0,
+        SteerPhase::Correcting { .. } => 1,
+        SteerPhase::Settling { .. } => 2,
+    };
+
     if turn == 0 {
         if forward == 0 {
-            if engaged || lon.hard_stop {
-                motor.hard_stop();
-                return (0, 0, true);
-            }
-            motor.standby();
             return (0, 0, true);
         }
-        motor.drive(forward, forward);
         return (forward, forward, false);
     }
+    (bias + turn, bias - turn, false)
+}
 
-    let (l, r) = (bias + turn, bias - turn);
-    motor.drive(l, r);
-    (l, r, false)
+/// 对准列(像素):画面中心 + `grab_aim_offset_px`。爪子轴线相对相机轴线若有装配偏心,
+/// 靠视觉闭环把球对到爪子那一列来补,而不是对准之后再开环转一下。
+fn aim_center(image_w: i32, cfg: &config::Config) -> i32 {
+    image_w / 2 + scaled_px_in(cfg.grab.grab_aim_offset_px, image_w, &cfg.chassis)
+}
+
+/// 方位角是否大到该先原地转对准(偏差 ≥ `pivot_offset_px`):这时不只是改用原地转,
+/// 还要停住车 —— 否则脉冲之间的直道/静置帧照旧满速前进,车一边点转一边往前冲,
+/// 方位角反而越拉越大(仿真里 0.335m 处偏差 -216px 一路冲到 -311px、停在球的侧旁)。
+pub(crate) fn aim_first(offset: i32, image_w: i32, chassis: &config::ChassisConfig) -> bool {
+    offset.abs() >= scaled_px_in(chassis.pivot_offset_px, image_w, chassis)
+}
+
+/// "够近且居中"的驻留判定(`grab_hold` 的结果)。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GrabHold {
+    /// 球中心相对对准列的偏差(像素,右正)。
+    pub offset: i32,
+    /// 球是否落在对准列 ± 近距死区内。
+    pub centered: bool,
+    /// 车速是否已低于 `grab_fire_max_speed`(停稳才计驻留)。
+    pub settled: bool,
+    /// 驻留到点,可以下爪。
+    pub fired: bool,
+    /// 这一帧判"停在了带外偏远处"并放开了门控:纵向闭环会再爬一拍(只供日志)。
+    pub short: bool,
+}
+
+/// 推进抓取门控并给出居中/停稳/触发三个状态,同时更新 `robot` 里与"够近且居中"绑定的状态
+/// (不碰硬件、不打日志)。`chase.rs` 的仿真台架与实车 `handle_detections` 共用这一份。
+pub(crate) fn grab_hold(
+    robot: &mut RobotState,
+    obs: &crate::chase::ChaseObservation,
+    ball_cx: i32,
+    image_w: i32,
+    now: Instant,
+    cfg: &config::Config,
+) -> GrabHold {
+    let offset = ball_cx - aim_center(image_w, cfg);
+    let center_margin = proximity_center_margin_in(image_w, obs.area_ema, &cfg.chassis);
+    let centered = offset.abs() <= center_margin;
+    // 车已停稳才允许计驻留:滑行中面积还在涨,此刻下爪抓到的是滑停后的位置。
+    let stopped = obs.closing_speed.abs() <= cfg.grab.grab_fire_max_speed.max(0.0);
+    // 车头也已停住:原地转的余转还会带着球扫过画面,这时球虽在中线上,爪子却在跟着车头横扫。
+    let max_swing = scaled_px_in(cfg.grab.grab_fire_max_swing_px, image_w, &cfg.chassis);
+    let swinging = robot
+        .last_hold_offset
+        .is_some_and(|prev| (offset - prev).abs() > max_swing);
+    robot.last_hold_offset = Some(offset);
+    let settled = stopped && !(max_swing > 0 && swinging);
+
+    // 预测滑停点:按现在的速度,车还要再滑 v·τ + v²/2a 才停住(与纵向闭环同一套制动模型)。
+    // 门控此前看滞后的面积:爬行速度下这一段就有 1cm 多 —— 12-19 下午 27 次到线有 14 次因此滑进了
+    // "太近"区。速度先滤一帧,且只在爬行/低速段(≤ GATE_LEAD_MAX_SPEED)用它:减速段里 α-β 的速度
+    // 读数比真实车速高近一倍(滞后),会把预测点甩到线前十几厘米处提前停车;快速逼近的收油
+    // 仍由纵向闭环的滑停预测负责。车停住后速度归零,预测点就落回实测面积。
+    let v_pos = obs.closing_speed.clamp(0.0, GATE_LEAD_MAX_SPEED);
+    let v_lead = match robot.v_stop {
+        Some(prev) => {
+            let next = prev + 0.5 * (v_pos - prev);
+            robot.v_stop = Some(next);
+            next
+        }
+        None => {
+            robot.v_stop = Some(v_pos);
+            v_pos
+        }
+    };
+    let a_brake = cfg.chassis.chase_brake_decel.max(0.10);
+    let lag = cfg.chassis.chase_brake_lag_s.max(0.0);
+    // 滞后项随实测滑行自适应缩放;动能项是物理,不缩放。
+    let lead = robot.lead_scale * v_lead * lag + v_lead * v_lead / (2.0 * a_brake);
+    let z_stop = (obs.z_hat - lead).max(0.03);
+    let area_stop = ((cfg.chassis.chase_dist_scale.max(0.01) / z_stop).powi(2)).clamp(0.0, 1.0);
+    let gate_fired = robot
+        .gate
+        .step_with_ema(area_stop.max(obs.area_ema), centered, settled, cfg, now);
+    let mut fired = false;
+    let mut short = false;
+    if robot.gate.engaged && centered {
+        // 进入抓球线后等车真正停住、面积收敛,再交接抓取(此前一进门控就下爪,决策用的是滑行中的读数)。
+        let since = *robot.hold_since.get_or_insert(now);
+        fired = gate_fired
+            && now.duration_since(since) >= Duration::from_millis(cfg.grab.grab_settle_ms);
+        if fired && obs.area_ema < cfg.grab.grab_area {
+            // 停在了带外偏远处(预测的滑行比实际长):放开门控,让纵向闭环再爬一拍。不抓 ——
+            // 实测偏远处直接抓全部空抓;也不退。这一颗球余下的逼近少扣一半滑行。
+            robot.gate.disengage();
+            robot.hold_since = None;
+            robot.lead_scale = (robot.lead_scale * 0.5).max(LEAD_SCALE_MIN);
+            fired = false;
+            short = true;
+        }
+        robot.prev_engaged = true;
+        robot.prev_hard_stop = true;
+        robot.turn_stall_frames = 0;
+        robot.smooth_turn = 0.0;
+        robot.status = RobotStatus::GrabTennis;
+        robot.steer_phase = SteerPhase::Straight;
+    } else {
+        robot.hold_since = None;
+    }
+    GrabHold {
+        offset,
+        centered,
+        settled,
+        fired,
+        short,
+    }
+}
+
+/// 近距无进展看门狗:任何基于模型的静摩擦补偿都可能在新地面/低电量下失效,这条是兜底。
+///
+/// z 低于 `stuck_watch_z` 时开始盯:等效距离或偏差连续 `stuck_timeout_ms` 没有实质改善
+/// (STUCK_PROGRESS_*),就判定卡死。实测死锁时 18~22 秒原地不动,这条把最坏情况压到
+/// "时限 + 一次后退"。返回 `true` 时已复位观测器/门控/转向状态,调用方负责发后退脉冲。
+pub(crate) fn stuck_watch_check(
+    robot: &mut RobotState,
+    obs: &crate::chase::ChaseObservation,
+    offset: i32,
+    now: Instant,
+    cfg: &config::Config,
+) -> bool {
+    if cfg.chassis.stuck_timeout_ms == 0 || obs.z_hat > cfg.chassis.stuck_watch_z {
+        robot.watch = ProgressWatch::default();
+        return false;
+    }
+    let off = offset.abs();
+    let w = &mut robot.watch;
+    let started = w.since.is_some();
+    let improved = started
+        && (obs.z_hat <= w.best_z - STUCK_PROGRESS_Z_M || off <= w.best_off - STUCK_PROGRESS_PX);
+    if !started || improved {
+        if !started {
+            w.best_z = obs.z_hat;
+            w.best_off = off;
+        } else {
+            w.best_z = w.best_z.min(obs.z_hat);
+            w.best_off = w.best_off.min(off);
+        }
+        w.since = Some(now);
+        return false;
+    }
+    // 不够"实质改善"的小变化也记入最佳值:否则慢速爬行每挪一点都重新计时,等于没有看门狗。
+    w.best_z = w.best_z.min(obs.z_hat);
+    w.best_off = w.best_off.min(off);
+    let Some(since) = w.since else {
+        return false;
+    };
+    if now.duration_since(since) < Duration::from_millis(cfg.chassis.stuck_timeout_ms) {
+        return false;
+    }
+
+    let recoveries = w.recoveries + 1;
+    robot.begin_chase();
+    robot.watch.recoveries = recoveries;
+    true
 }
 
 /// 每帧一次的转向决策（保留供既有单元测试验证）。
@@ -1195,6 +1871,8 @@ fn straight_forward(area_ratio: f32, engaged: bool) -> i32 {
 }
 
 /// 修正脉冲里保留多少前进分量:远处给全量(边走边修的差速),近处归零(原地转)。
+/// (实战路径 `servo_step_with_lon` 直接按 `inplace` 取 0 / forward;这里保留给既有测试。)
+#[cfg(test)]
 fn turn_forward_bias(forward: i32, area_ratio: f32) -> i32 {
     if area_ratio >= config::get().chassis.turn_inplace_area {
         0
@@ -1203,14 +1881,37 @@ fn turn_forward_bias(forward: i32, area_ratio: f32) -> i32 {
     }
 }
 
-/// 修正脉冲的转向幅值,与 `turn_forward_bias` 同一个分界:近处原地转用实测过的
-/// `TURN_PULSE_SPEED`,远处差速段用小一档的 `TURN_PULSE_SPEED_DIFF`。
+/// 修正脉冲的转向幅值（保留供既有测试验证）。
+#[cfg(test)]
 fn turn_amplitude(area_ratio: f32) -> i32 {
     let chassis = config::get().chassis;
     if area_ratio >= chassis.turn_inplace_area {
         chassis.turn_pulse_speed
     } else {
         chassis.turn_pulse_speed_diff
+    }
+}
+
+/// 平滑比例转向幅值：按超出死区的归一化偏移量在 `[柔和下限, 配置上限]` 内线性缩放，
+/// 小偏移不再猛抽满幅，大偏移仍能干脆收敛；原地转下限托底在 ≥20（高于实测 21.5% 静摩擦线）。
+fn smooth_turn_amplitude(
+    offset: i32,
+    image_w: i32,
+    area_ratio: f32,
+    chassis: &config::ChassisConfig,
+) -> i32 {
+    let half_w = (image_w / 2).max(1) as f32;
+    let break_px = scaled_px(chassis.lane_break_px, image_w) as f32;
+    let excess = ((offset.abs() as f32 - break_px).max(0.0) / (half_w - break_px).max(1.0))
+        .clamp(0.0, 1.0);
+    if area_ratio >= chassis.turn_inplace_area {
+        let min_amp = ((chassis.turn_pulse_speed * 4) / 5).max(18) as f32;
+        let max_amp = chassis.turn_pulse_speed.max(min_amp as i32) as f32;
+        (min_amp + (max_amp - min_amp) * excess).round() as i32
+    } else {
+        let min_amp = (chassis.turn_pulse_speed_diff / 2).max(5) as f32;
+        let max_amp = chassis.turn_pulse_speed_diff.max(min_amp as i32) as f32;
+        (min_amp + (max_amp - min_amp) * excess).round() as i32
     }
 }
 
@@ -1226,7 +1927,9 @@ fn bucket_enabled() -> bool {
     config::get().bucket.chase_bucket && std::env::var("AKARS_NO_BUCKET").is_err()
 }
 
-/// 推进转向阶段。
+/// 推进转向阶段（读全局配置；仿真台架用 [`advance_steer_phase_in`] 显式传配置,
+/// 否则被测的转向行为和台架手里的 `akars.toml` 不是同一组参数）。
+#[cfg(test)]
 fn advance_steer_phase(
     robot: &mut RobotState,
     offset: i32,
@@ -1235,26 +1938,53 @@ fn advance_steer_phase(
     area_ratio: f32,
     now: Instant,
 ) {
+    advance_steer_phase_in(
+        robot,
+        offset,
+        prev_offset,
+        image_w,
+        area_ratio,
+        now,
+        &config::get().chassis,
+    )
+}
+
+fn advance_steer_phase_in(
+    robot: &mut RobotState,
+    offset: i32,
+    prev_offset: Option<i32>,
+    image_w: i32,
+    area_ratio: f32,
+    now: Instant,
+    chassis: &config::ChassisConfig,
+) {
     match robot.steer_phase {
         SteerPhase::Straight => {
-            if offset.abs() > scaled_px(config::get().chassis.lane_break_px, image_w) {
+            if offset.abs() > scaled_px_in(chassis.lane_break_px, image_w, chassis) {
                 let dir = if offset >= 0 { 1 } else { -1 };
+                // 与 `steer_decision` 同一口径:近到"边走边修会顶球"、或方位角大到要先对准,
+                // 这个脉冲是原地转,时长下限用 `turn_pulse_min_inplace_ms`。
+                let inplace = area_ratio >= chassis.turn_inplace_area
+                    || aim_first(offset, image_w, chassis);
                 robot.steer_phase = SteerPhase::Correcting {
-                    until: now + Duration::from_millis(pulse_ms(offset, image_w, area_ratio)),
+                    until: now
+                        + Duration::from_millis(pulse_ms_in(
+                            offset, image_w, area_ratio, inplace, chassis,
+                        )),
                     dir,
                 };
             }
         }
         SteerPhase::Correcting { until, .. } => {
             // 提前结束脉冲的两种情况:预测刹车说到位了,或者偏差已经翻号(转过头)。
-            let braked = brake_scale(offset, prev_offset) <= 0.0;
+            let braked = brake_scale_in(offset, prev_offset, chassis) <= 0.0;
             let flipped = matches!(
                 prev_offset,
                 Some(prev) if prev != 0 && offset != 0 && prev.signum() != offset.signum()
             );
             if braked || flipped || now >= until {
                 robot.steer_phase = SteerPhase::Settling {
-                    until: now + Duration::from_millis(config::get().chassis.correct_settle_ms),
+                    until: now + Duration::from_millis(chassis.correct_settle_ms),
                 };
             }
         }
@@ -1267,26 +1997,53 @@ fn advance_steer_phase(
 }
 
 /// 修正脉冲时长:幅值恒定,时长正比于偏差(时间平均 = 细修正),夹在实测区间内。
+#[cfg(test)]
 fn pulse_ms(offset: i32, image_w: i32, area_ratio: f32) -> u64 {
-    let chassis = config::get().chassis;
+    pulse_ms_in(offset, image_w, area_ratio, false, &config::get().chassis)
+}
+
+/// 修正脉冲时长:幅值恒定,时长正比于偏差(时间平均 = 细修正),夹在实测区间内。
+/// `inplace` = 这一发是原地转:时长下限改用 `turn_pulse_min_inplace_ms`(可取到一帧以内,
+/// 让每个近距脉冲恰好占 1 帧 —— 2 帧的脉冲一次转 ~70px,比车道阈值 24px 大得多,只会来回摆)。
+fn pulse_ms_in(
+    offset: i32,
+    image_w: i32,
+    area_ratio: f32,
+    inplace: bool,
+    chassis: &config::ChassisConfig,
+) -> u64 {
     let half_width = (image_w / 2).max(1) as f32;
     let norm = (offset.abs() as f32 / half_width).min(1.0);
     let damp = (1.0 - area_ratio.max(0.0)).clamp(chassis.proximity_damp_min, 1.0);
-    (chassis.turn_pulse_gain_ms * norm * damp).round().clamp(
-        chassis.turn_pulse_min_ms as f32,
-        chassis.turn_pulse_max_ms as f32,
-    ) as u64
+    let max_ms = chassis.turn_pulse_max_ms;
+    let min_ms = if inplace {
+        chassis.turn_pulse_min_inplace_ms.min(max_ms)
+    } else {
+        chassis.turn_pulse_min_ms.min(max_ms)
+    };
+    (chassis.turn_pulse_gain_ms * norm * damp)
+        .round()
+        .clamp(min_ms as f32, max_ms as f32) as u64
 }
 
 /// 按参考帧宽等比缩放一个像素阈值。
 fn scaled_px(px: i32, image_w: i32) -> i32 {
-    ((px as f32) * image_w as f32 / config::get().chassis.reference_frame_width)
+    scaled_px_in(px, image_w, &config::get().chassis)
+}
+
+fn scaled_px_in(px: i32, image_w: i32, chassis: &config::ChassisConfig) -> i32 {
+    ((px as f32) * image_w as f32 / chassis.reference_frame_width)
         .round()
         .max(1.0) as i32
 }
 
 /// 预测刹车系数:1.0 = 全速转,0.0 = 停止转向。
+#[cfg(test)]
 fn brake_scale(offset: i32, prev_offset: Option<i32>) -> f32 {
+    brake_scale_in(offset, prev_offset, &config::get().chassis)
+}
+
+fn brake_scale_in(offset: i32, prev_offset: Option<i32>, chassis: &config::ChassisConfig) -> f32 {
     let Some(prev) = prev_offset else {
         return 1.0;
     };
@@ -1295,7 +2052,7 @@ fn brake_scale(offset: i32, prev_offset: Option<i32>) -> f32 {
         // 没在收敛(还没转起来,或被前进带来的方位变化抵消)→ 不刹车。
         return 1.0;
     }
-    let margin = config::get().chassis.brake_travel_margin;
+    let margin = chassis.brake_travel_margin;
     let room = offset.abs() as f32;
     ((room - travel) / (travel * (margin - 1.0))).clamp(0.0, 1.0)
 }
@@ -1360,14 +2117,8 @@ fn backoff_pulse(motor: &mut Motor) {
 /// 确认够近且居中后进入抓取序列。太近的话先安排一段后退,否则直接开始左转微调。
 fn start_grab(robot: &mut RobotState, area_ratio: f32) {
     let cfg = config::get();
-    robot.gate.reset();
-    robot.chase.reset();
-    robot.prev_engaged = false;
-    robot.prev_steer_phase = 0;
-    robot.prev_hard_stop = false;
-    robot.turn_stall_frames = 0;
+    robot.begin_chase();
     robot.backoff_retries = 0;
-    robot.steer_phase = SteerPhase::Straight;
 
     if area_ratio >= cfg.grab.grab_area_max {
         eprintln!("[grab] too close, backing up first");
@@ -1375,10 +2126,12 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32) {
             "[grab] start_grab ema={area_ratio:.3} >= max={:.3} -> Backoff",
             cfg.grab.grab_area_max
         ));
+        // 停进了"太近"区:这一轮余下的逼近多扣一半滑行(预测偏短)。
+        robot.lead_scale = (robot.lead_scale * 1.5).min(LEAD_SCALE_MAX);
         robot.grab_phase = GrabPhase::Backoff;
     } else {
         blackbox_log(&format!(
-            "[grab] start_grab ema={area_ratio:.3} -> Turn (cnt={} dir={:?})",
+            "[grab] start_grab ema={area_ratio:.3} -> grab (blind_turn={} dir={:?})",
             cfg.grab.grab_turn_count, cfg.grab.grab_turn_direction
         ));
         robot.grab_phase = GrabPhase::Turn;
@@ -1417,6 +2170,8 @@ fn finish_grab_with_motor(
         robot.prev_engaged = false;
         robot.prev_steer_phase = 0;
         robot.turn_stall_frames = 0;
+        robot.smooth_turn = 0.0;
+        robot.search_ramp = 0;
         robot.prev_hard_stop = false;
         robot.steer_phase = SteerPhase::Straight;
         robot.grab_phase = GrabPhase::Closing {
@@ -1425,7 +2180,7 @@ fn finish_grab_with_motor(
         return;
     }
     if bucket_mode {
-        // 与桶流程唯一的分岔点:不松爪,立刻左转找红桶。
+        // 与桶流程唯一的分岔点:不松爪,按上层规划方向（或默认方向）立刻扫桶。
         eprintln!("[bucket] ball held -> searching for bucket");
         robot.grab_phase = GrabPhase::Idle;
         robot.status = RobotStatus::ChaseTennis;
@@ -1433,13 +2188,22 @@ fn finish_grab_with_motor(
         robot.chase.reset();
         robot.prev_engaged = false;
         robot.prev_steer_phase = 0;
+        robot.smooth_turn = 0.0;
+        robot.search_ramp = 0;
         robot.turn_stall_frames = 0;
         robot.prev_hard_stop = false;
         robot.miss_count = 0;
         robot.steer_phase = SteerPhase::Straight;
-        robot.bucket.start_and_search(motor);
+        // 找桶先朝"转得少的那一侧"扫:按投完球以来找球净转的拍数反推桶的方位。
+        let (dir, expect) = bucket_search_hint(
+            &robot.scan,
+            config::get().chassis.scan_steps_per_turn,
+        );
+        robot.bucket.start_and_search_with_hint(motor, None, dir, expect);
         return;
     }
+    robot.smooth_turn = 0.0;
+    robot.search_ramp = 0;
     robot.grab_phase = GrabPhase::Closing {
         until: now + Duration::from_millis(config::get().grab.grab_close_ms),
     };
@@ -1451,9 +2215,9 @@ fn finish_grab_with_motor(
 enum BackoffNext {
     /// 仍然太近(面积达上限或球底仍出镜头)且重试未封顶:再退一段。
     ReBackoff,
-    /// 落在可抓带内:进盲转。
+    /// 落在可抓带 `[grab_area, grab_area_max)` 内:进抓取。
     Turn,
-    /// 退过头/球丢了/封顶仍贴脸:取消本次抓取,回追球重新逼近。
+    /// 退到带外偏远/球丢了/封顶仍贴脸:取消本次抓取,回追球重新逼近。
     Abort,
 }
 
@@ -1473,8 +2237,9 @@ fn backoff_next(area: f32, clipped: bool, cfg: &config::Config, retries: u32) ->
     } else if too_close {
         // 重试封顶仍贴脸:盲转硬抓比放弃危险得多,回追球重新平滑逼近。
         BackoffNext::Abort
-    } else if area < cfg.grab.grab_area * 0.85 {
-        // 留 15% 下容差，避免轻微退过 grab_area 就直接放弃重追造成前进/后退死循环。
+    } else if area < cfg.grab.grab_area {
+        // 退到了带外偏远处:别硬抓(12-19 下午后退后落在 0.375/0.407 的两次直接抓全部空抓),
+        // 回追球由纵向闭环重新爬进带内。
         BackoffNext::Abort
     } else {
         BackoffNext::Turn
@@ -1559,21 +2324,26 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
             // 旧实现把"转 grab_turn_ms / 停 grab_turn_gap_ms"交给逐帧状态机推进,
             // 而帧周期(~60ms,相机卡顿时更久)直接量化了脉冲长度 —— 同一条命令
             // 有时只转半截、有时一股脑转过去,落爪位置跟着漂。
-            blind_turn_sequence(motor);
+            // grab_turn_count = 0 时不转:视觉对准之后车再转 θ,爪子就偏离球心 L·sinθ。
+            if cfg.grab.grab_turn_count > 0 {
+                blind_turn_sequence(motor);
+            }
             let pre_pulses = arm.read_all_pulses();
             blackbox_log(&format!(
                 "[arm] pre_grab p0={:?} p1={:?} p2={:?}",
                 pre_pulses.0, pre_pulses.1, pre_pulses.2
             ));
-            let pre_v = arm.probe_voltages();
-            blackbox_log(&format!(
-                "[arm] pre_grab_volt s0={:?} s1={:?} s2={:?}",
-                pre_v.0, pre_v.1, pre_v.2
-            ));
+            if std::env::var_os("AKARS_PROBE_VOLT").is_some() {
+                let pre_v = arm.probe_voltages();
+                blackbox_log(&format!(
+                    "[arm] pre_grab_volt s0={:?} s1={:?} s2={:?}",
+                    pre_v.0, pre_v.1, pre_v.2
+                ));
+            }
             // arm.grab() 阻塞执行抓取动作，结束时返回抬臂后读回的夹爪判定。
             let verdict = arm.grab();
             blackbox_log(&format!("[arm] grab verdict={verdict:?}"));
-            // 上面两段都是阻塞的,`now` 已过期,收尾计时从当前重新起算;持球时立刻起转左转找红桶。
+            // 上面两段都是阻塞的,`now` 已过期,收尾计时从当前重新起算;持球时立刻左转找红桶。
             finish_grab_with_motor(robot, Instant::now(), bucket_mode, verdict, motor);
         }
 
@@ -1638,10 +2408,10 @@ enum TurnStep {
 
 /// 盲转微调的时间表。纯数据,单元测试直接钉住段序与时长。
 ///
-/// 每段都是固定时长,而不是"转到看不见球为止"之类的闭环:爪子与相机之间有
-/// 装配常量偏心,补的就是这个常量。末尾多留一段静置,停稳后再下爪。
+/// 每段都是固定时长,而不是"转到看不见球为止"之类的闭环:只有爪子与相机之间确有
+/// 装配常量偏心时才该用它(偏心量 L·sinθ 对得上才成立);`grab_turn_count = 0` 表示不转。
 fn blind_turn_plan(cfg: &config::Config) -> Vec<TurnStep> {
-    let turns = cfg.grab.grab_turn_count.max(1);
+    let turns = cfg.grab.grab_turn_count.max(0);
     let mut plan = Vec::with_capacity(turns as usize * 2);
     for i in 0..turns {
         if i > 0 {
@@ -1655,7 +2425,7 @@ fn blind_turn_plan(cfg: &config::Config) -> Vec<TurnStep> {
 
 /// 按墙钟驱动一段,期间按固定节奏重发目标速度。结束点由 deadline 决定,
 /// 而不是"下一次调用时再判断"——脉冲长度因此与主循环帧节奏无关。
-fn drive_for(motor: &mut Motor, left: i32, right: i32, ms: u64) {
+pub(crate) fn drive_for(motor: &mut Motor, left: i32, right: i32, ms: u64) {
     let deadline = Instant::now() + Duration::from_millis(ms);
     loop {
         motor.drive(left, right);
@@ -1683,6 +2453,8 @@ fn blind_turn_sequence(motor: &mut Motor) {
     }
 }
 
+/// 基础中心死区按帧宽缩放(保留给既有单元测试;实战路径走 `proximity_center_margin_in`)。
+#[cfg(test)]
 fn scaled_center_margin(image_w: i32) -> i32 {
     let chassis = config::get().chassis;
     ((chassis.center_margin as f32) * image_w as f32 / chassis.reference_frame_width)
@@ -1690,10 +2462,20 @@ fn scaled_center_margin(image_w: i32) -> i32 {
         .max(1.0) as i32
 }
 
+#[cfg(test)]
 fn proximity_center_margin(image_w: i32, area_ratio: f32) -> i32 {
-    let base = scaled_center_margin(image_w) as f32;
-    let gain = config::get().chassis.margin_proximity_gain;
-    (base * (1.0 + gain * area_ratio.max(0.0))).round().max(1.0) as i32
+    proximity_center_margin_in(image_w, area_ratio, &config::get().chassis)
+}
+
+fn proximity_center_margin_in(
+    image_w: i32,
+    area_ratio: f32,
+    chassis: &config::ChassisConfig,
+) -> i32 {
+    let base = scaled_px_in(chassis.center_margin, image_w, chassis) as f32;
+    (base * (1.0 + chassis.margin_proximity_gain * area_ratio.max(0.0)))
+        .round()
+        .max(1.0) as i32
 }
 
 fn sleep_us(us: u64) {
@@ -1704,13 +2486,14 @@ fn sleep_us(us: u64) {
 mod tests {
     use super::{
         BackoffNext, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CORRECT_SETTLE_MS,
-        GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GrabGate, GrabPhase, LANE_BREAK_PX, RobotState,
-        RobotStatus, SteerPhase, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS,
-        TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep, advance_grab,
-        advance_steer_phase, approach_speed, backoff_next, ball_bottom_clipped, blind_turn_plan,
-        blind_turn_sequence, brake_scale, finish_grab, grab_turn_wheels, proximity_center_margin,
-        pulse_ms, scaled_center_margin, scaled_px, steer_turn, straight_forward, turn_amplitude,
-        turn_forward_bias,
+        GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GRAB_STOP_AREA, GrabGate, GrabPhase, LANE_BREAK_PX,
+        RobotState, RobotStatus, ScanSearch, SteerPhase, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS,
+        TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep,
+        advance_grab, advance_steer_phase, approach_speed, backoff_next, ball_bottom_clipped,
+        blind_turn_plan, blind_turn_sequence, brake_scale, bucket_search_hint, copy_file_synced,
+        finish_grab, grab_hold, grab_turn_wheels, is_target_switch, proximity_center_margin, pulse_ms,
+        scan_wheels, scaled_center_margin, scaled_px, servo_step_with_lon, smooth_turn_amplitude,
+        steer_turn, straight_forward, stuck_watch_check, turn_amplitude, turn_forward_bias,
     };
     use crate::arm::{Arm, GrabVerdict};
     use crate::config::{self, GrabTurnDirection};
@@ -2167,16 +2950,198 @@ mod tests {
         more.grab.grab_turn_count = 4;
         assert_eq!(blind_turn_plan(&more).len(), 8);
 
-        // 0 / 负数退化成一次:不能"转了但不抓"。
+        // 0 = 不盲转:时间表里不能再有任何一段 Drive(视觉对准之后车一动,爪子就偏离球心)。
         let mut zero = cfg;
         zero.grab.grab_turn_count = 0;
-        assert_eq!(
-            blind_turn_plan(&zero),
-            vec![
-                TurnStep::Drive(cfg.grab.grab_turn_ms),
-                TurnStep::Settle(cfg.grab.grab_turn_gap_ms),
-            ]
+        assert!(
+            blind_turn_plan(&zero)
+                .iter()
+                .all(|step| !matches!(step, TurnStep::Drive(_))),
+            "grab_turn_count = 0 时不应再有转向段"
         );
+        let mut negative = cfg;
+        negative.grab.grab_turn_count = -3;
+        assert!(blind_turn_plan(&negative).iter().all(|step| !matches!(step, TurnStep::Drive(_))));
+    }
+
+    /// 停稳才计驻留:居中但还在滑行时,过了驻留窗也不触发;停稳后重新计满才触发。
+    /// 实测滑行中触发的抓取会再滑进 1~4cm,面积 ≥0.52 触发的 4 次全部空抓。
+    #[test]
+    fn grab_gate_waits_until_settled() {
+        let cfg = gate_cfg();
+        let t0 = Instant::now();
+        let mut gate = GrabGate::default();
+        gate.observe(0.35, &cfg);
+        assert!(!gate.step(true, false, &cfg, t0));
+        assert!(!gate.step(true, false, &cfg, t0 + Duration::from_millis(500)));
+        assert!(gate.since.is_none(), "滑行期间不累计驻留");
+        let settled_at = t0 + Duration::from_millis(600);
+        assert!(!gate.step(true, true, &cfg, settled_at));
+        assert!(gate.step(
+            true,
+            true,
+            &cfg,
+            settled_at + Duration::from_millis(cfg.grab.grab_confirm_ms)
+        ));
+    }
+
+    /// 车头还在摆(原地转的余转带着球扫过画面)时不下爪:球虽在中线上,爪子正跟着车头横扫。
+    #[test]
+    fn grab_hold_waits_until_swing_stops() {
+        let mut cfg = config::Config::default();
+        cfg.grab.grab_confirm_ms = 50;
+        let mut robot = RobotState::default();
+        let obs = crate::chase::ChaseObservation {
+            z_hat: 0.107,
+            closing_speed: 0.0,
+            area_ema: 0.45,
+            ..crate::chase::ChaseObservation::default()
+        };
+        let t0 = Instant::now();
+        // 球在中线两侧逐帧跳 50px(车头在转):够近、居中、车速为 0,也不能触发。
+        let mut cx = 295;
+        let _ = grab_hold(&mut robot, &obs, cx, W, t0, &cfg);
+        for i in 0..8 {
+            cx = 640 - cx;
+            let hold = grab_hold(
+                &mut robot,
+                &obs,
+                cx,
+                W,
+                t0 + Duration::from_millis(60 * (i + 1)),
+                &cfg,
+            );
+            assert!(hold.centered && !hold.settled, "车头在摆,不算停稳(第 {i} 帧)");
+            assert!(!hold.fired, "车头还在摆的时候不能下爪(第 {i} 帧)");
+        }
+        // 余转停住:偏差不再变化 → 停稳 → 驻留到点。
+        cx = 640 - cx;
+        let mut now = t0 + Duration::from_millis(60 * 9);
+        let hold = grab_hold(&mut robot, &obs, cx, W, now, &cfg);
+        assert!(!hold.settled, "刚停下的这一帧还带着上一帧的摆动");
+        now += Duration::from_millis(60);
+        let hold = grab_hold(&mut robot, &obs, cx, W, now, &cfg);
+        assert!(hold.settled, "车头停住后应判停稳");
+        assert!(!hold.fired, "驻留时间未到");
+        now += Duration::from_millis(60);
+        let hold = grab_hold(&mut robot, &obs, cx, W, now, &cfg);
+        assert!(hold.fired, "车头停住后应下爪");
+    }
+
+    /// 原地转脉冲第一帧就是完整幅值。第 11 次修改的斜坡限速让 1 帧的短脉冲永远停在第一档
+    /// (cmd 7 ≈ 17% PWM),低于原地转的起动门限 —— 实测三个空档共 48 秒每周期都发 L=-7 R=7,车不动。
+    #[test]
+    fn inplace_pulse_is_full_amplitude_from_first_frame() {
+        let mut robot = RobotState::default();
+        let motor = &mut Motor::mock();
+        let lon = crate::chase::LongitudinalCmd {
+            forward_cmd: 11,
+            ..crate::chase::LongitudinalCmd::default()
+        };
+        // 球偏左 228px、已近(面积 0.28):左轮倒、右轮进,幅值 = turn_pulse_speed,没有前进分量。
+        let (l, r, hs) =
+            servo_step_with_lon(-228, Some(-228), W, 0.28, false, lon, &mut robot, motor);
+        assert_eq!((l, r, hs), (-TURN_PULSE_SPEED, TURN_PULSE_SPEED, false));
+        assert_eq!(robot.smooth_turn as i32, -TURN_PULSE_SPEED);
+        // 方位角大时即使球还远(面积 0.05)也先原地转对准,不带着大幅值画弧。
+        let mut far = RobotState::default();
+        let (l, r, _) = servo_step_with_lon(200, Some(200), W, 0.05, false, lon, &mut far, motor);
+        assert_eq!((l, r), (TURN_PULSE_SPEED, -TURN_PULSE_SPEED));
+    }
+
+    /// 原地转卡死加成跨脉冲保持:偏差不变就逐脉冲 +2,经过静置/直道不清零;偏差变了才衰减。
+    #[test]
+    fn pivot_stall_boost_persists_across_pulses() {
+        let mut robot = RobotState::default();
+        let motor = &mut Motor::mock();
+        let lon = crate::chase::LongitudinalCmd::default();
+        // 每次调用都把"上一帧相位"置为直道,等价于一个新脉冲的起点帧。
+        fn pulse(robot: &mut RobotState, offset: i32, motor: &mut Motor) -> i32 {
+            robot.prev_steer_phase = 0;
+            let lon = crate::chase::LongitudinalCmd::default();
+            let (l, _, _) =
+                servo_step_with_lon(offset, Some(offset), W, 0.28, false, lon, robot, motor);
+            l.abs()
+        }
+        assert_eq!(pulse(&mut robot, -228, motor), TURN_PULSE_SPEED, "首个脉冲不带加成");
+        // 模拟脉冲之后的静置帧:不许把卡死计数清掉,也不许累加。
+        robot.steer_phase = SteerPhase::Settling {
+            until: Instant::now() + Duration::from_millis(50),
+        };
+        let _ = servo_step_with_lon(-228, Some(-228), W, 0.28, false, lon, &mut robot, motor);
+        assert_eq!(robot.turn_stall_frames, 0, "静置帧不动卡死计数");
+        robot.steer_phase = SteerPhase::Straight;
+        assert_eq!(pulse(&mut robot, -228, motor), TURN_PULSE_SPEED + 2, "偏差没变 → 加成 +2");
+        assert_eq!(pulse(&mut robot, -228, motor), TURN_PULSE_SPEED + 4);
+        assert_eq!(robot.turn_stall_frames, 4);
+        // 偏差变了 100px:转起来了,加成回落。逐成功脉冲 -2,与卡死时的 +2 对称:门限边缘的
+        // 幅值"时动时不动"时,加成停在刚好稳定转得动的档位;一次就清零会让它反复从头爬。
+        assert_eq!(
+            pulse(&mut robot, -128, motor),
+            TURN_PULSE_SPEED + 2,
+            "转起来后加成回落一档"
+        );
+        assert_eq!(
+            pulse(&mut robot, -28, motor),
+            TURN_PULSE_SPEED,
+            "连续转起来 → 回到基础幅值"
+        );
+    }
+
+    /// 近距无进展看门狗:距离与偏差都不变,到时限判定卡死并复位状态;有进展或还远则不触发。
+    #[test]
+    fn stuck_watch_fires_only_without_progress() {
+        let mut cfg = config::Config::default();
+        cfg.chassis.stuck_timeout_ms = 1000;
+        let t0 = Instant::now();
+        let obs = crate::chase::ChaseObservation {
+            z_hat: 0.135,
+            closing_speed: 0.0,
+            ..crate::chase::ChaseObservation::default()
+        };
+        let mut robot = RobotState::default();
+        robot.chase.observe(0.28, 0.055, &cfg);
+        for ms in [0u64, 300, 600, 900] {
+            assert!(!stuck_watch_check(
+                &mut robot,
+                &obs,
+                -228,
+                t0 + Duration::from_millis(ms),
+                &cfg
+            ));
+        }
+        assert!(
+            stuck_watch_check(&mut robot, &obs, -228, t0 + Duration::from_millis(1000), &cfg),
+            "1 秒没有任何进展应判定卡死"
+        );
+        assert!(!robot.chase.is_initialized(), "卡死复位观测器,后退后重新量距");
+        assert_eq!(robot.watch.recoveries, 1);
+
+        // 偏差在缩小 = 原地转起来了,不算卡死。
+        let mut robot = RobotState::default();
+        robot.chase.observe(0.28, 0.055, &cfg);
+        for (i, off) in [-228, -180, -130, -80].iter().enumerate() {
+            assert!(!stuck_watch_check(
+                &mut robot,
+                &obs,
+                *off,
+                t0 + Duration::from_millis(900 * (i as u64 + 1)),
+                &cfg
+            ));
+        }
+        // 还远(z > stuck_watch_z)不看。
+        let mut robot = RobotState::default();
+        let far = crate::chase::ChaseObservation {
+            z_hat: 0.60,
+            ..obs
+        };
+        assert!(!stuck_watch_check(
+            &mut robot,
+            &far,
+            -228,
+            t0 + Duration::from_secs(30),
+            &cfg
+        ));
     }
 
     /// 整段盲转一次调用跑满全部计划时长 —— 脉冲长度由墙钟决定,
@@ -2262,6 +3227,8 @@ mod tests {
         let mut cfg = config::Config::default();
         cfg.grab.grab_area = 0.30;
         cfg.grab.grab_area_max = 0.35;
+        // 这组用例考的是滞回/驻留 mechanics:停车线就放在带下沿,进入即到线。
+        cfg.grab.grab_stop_area = 0.30;
         cfg.grab.grab_hysteresis_frac = 0.1;
         cfg.grab.grab_confirm_ms = 300;
         cfg.grab.area_filter_alpha = 0.4;
@@ -2280,7 +3247,7 @@ mod tests {
         for i in 0..16u64 {
             let raw = if i % 2 == 0 { 0.29 } else { 0.31 };
             gate.observe(raw, &cfg);
-            if gate.step(true, &cfg, t0 + Duration::from_millis(i * 50)) {
+            if gate.step(true, true, &cfg, t0 + Duration::from_millis(i * 50)) {
                 fired = true;
                 break;
             }
@@ -2300,7 +3267,7 @@ mod tests {
             let mut fired_at = None;
             for i in 0..12u64 {
                 gate.observe(0.35, &cfg);
-                if gate.step(true, &cfg, t0 + Duration::from_millis(i * step_ms)) {
+                if gate.step(true, true, &cfg, t0 + Duration::from_millis(i * step_ms)) {
                     fired_at = Some(i * step_ms);
                     break;
                 }
@@ -2320,16 +3287,16 @@ mod tests {
         let t0 = Instant::now();
         let mut gate = GrabGate::default();
         gate.observe(0.31, &cfg);
-        gate.step(true, &cfg, t0);
+        gate.step(true, true, &cfg, t0);
         assert!(gate.engaged);
         // 带内回落(0.29 > 0.27):仍 engaged。
         gate.observe(0.29, &cfg);
-        gate.step(true, &cfg, t0 + Duration::from_millis(100));
+        gate.step(true, true, &cfg, t0 + Duration::from_millis(100));
         assert!(gate.engaged, "阈值带内抖动靠滞回保持 engage");
         // 持续低于退出线:退出并清掉驻留计时。
         for i in 0..3 {
             gate.observe(0.10, &cfg);
-            gate.step(true, &cfg, t0 + Duration::from_millis(200 + i * 50));
+            gate.step(true, true, &cfg, t0 + Duration::from_millis(200 + i * 50));
         }
         assert!(!gate.engaged, "ema 跌过 grab_area - band 应退出");
         assert!(gate.since.is_none(), "退出后驻留计时应清零");
@@ -2379,12 +3346,17 @@ mod tests {
             BackoffNext::Abort,
             "没看到球(未观测)不得硬抓"
         );
-        // 贴边但面积处于抓球甜点中段（0.85*grab_area .. 0.90*grab_area_max）→ 正常进 Turn，不误 Abort；
+        // 贴边但面积在可抓带内（grab_area .. 0.90*grab_area_max）→ 正常进 Turn，不误 Abort；
         // 贴边且面积逼近上限（≥ 0.90*grab_area_max，如削矮畸变）→ 仍判过近 ReBackoff。
         assert_eq!(
-            backoff_next(0.28, true, &cfg, 0),
+            backoff_next(0.31, true, &cfg, 0),
             BackoffNext::Turn,
-            "甜点中段仅触及底边余量不应误判过近或 Abort"
+            "带内仅触及底边余量不应误判过近或 Abort"
+        );
+        assert_eq!(
+            backoff_next(0.28, true, &cfg, 0),
+            BackoffNext::Abort,
+            "退到了带外偏远处不硬抓(12-19 下午 0.375/0.407 两次直接抓全部空抓)"
         );
         assert_eq!(
             backoff_next(0.33, true, &cfg, 0),
@@ -2465,5 +3437,256 @@ mod tests {
             h: 281.0,
         }; // w−h = 19,阈值内不触发
         assert!(!ball_bottom_clipped(&d, 360));
+    }
+
+    /// 平滑比例转向幅值：小偏置柔和起步（不猛抽），大偏置平滑增至配置上限，
+    /// 近距原地转下限保持在静摩擦安全线以上（≥20）。
+    #[test]
+    fn smooth_turn_amplitude_scales_monotonically_with_offset() {
+        let cfg: config::Config =
+            toml::from_str(include_str!("../akars.toml")).expect("akars.toml 应能解析");
+        let ch = cfg.chassis;
+        // 远距差速段：小偏置 < 大偏置 <= turn_pulse_speed_diff
+        let far_small = smooth_turn_amplitude(40, 640, 0.05, &ch);
+        let far_big = smooth_turn_amplitude(260, 640, 0.05, &ch);
+        assert!(far_small >= 5 && far_small < far_big && far_big <= ch.turn_pulse_speed_diff);
+        // 近距原地转段：小偏置（20..60px）明显小于满幅，且 ≥18 保证柔和破除旋转静摩擦
+        let near_small = smooth_turn_amplitude(35, 640, 0.25, &ch);
+        let near_big = smooth_turn_amplitude(320, 640, 0.25, &ch);
+        assert!(
+            near_small >= 18 && near_small < near_big && near_big == ch.turn_pulse_speed,
+            "near_small={near_small}, near_big={near_big}, cap={}",
+            ch.turn_pulse_speed
+        );
+    }
+
+    // ── 第13次修改:停得准 + 找得到 ─────────────────────────────────────────
+
+    fn board_cfg() -> config::Config {
+        // 实车窗口:0.42~0.52,停车线 0.44(窗口中段偏近一侧,0.41 以远实测空抓)。
+        let mut cfg = config::Config::default();
+        cfg.grab.grab_area = 0.42;
+        cfg.grab.grab_area_max = 0.52;
+        cfg.grab.grab_stop_area = GRAB_STOP_AREA;
+        cfg.grab.grab_confirm_ms = 50;
+        cfg
+    }
+
+    fn obs_at(z: f32, v: f32) -> crate::chase::ChaseObservation {
+        let c = crate::chase::DEFAULT_DIST_SCALE_M;
+        crate::chase::ChaseObservation {
+            z_hat: z,
+            closing_speed: v,
+            area_ema: ((c / z).powi(2)).clamp(0.0, 1.0),
+            ..crate::chase::ChaseObservation::default()
+        }
+    }
+
+    /// 停车线夹在可抓带内:窗口仍由 grab_area / grab_area_max 定义。
+    #[test]
+    fn stop_line_is_clamped_inside_grab_band() {
+        let mut cfg = board_cfg();
+        assert_eq!(GrabGate::stop_line(&cfg), 0.44);
+        cfg.grab.grab_stop_area = 0.90;
+        assert_eq!(GrabGate::stop_line(&cfg), 0.51, "越过太近线:压到带内上沿之下");
+        cfg.grab.grab_stop_area = 0.0;
+        assert_eq!(GrabGate::stop_line(&cfg), 0.42, "低于带下沿:抬到 grab_area");
+        cfg.grab.grab_area_max = 0.40;
+        assert_eq!(GrabGate::stop_line(&cfg), 0.42, "带配反了:退回 grab_area");
+    }
+
+    /// 门控按"预测滑停点"判够近:面积还只有 0.33、但车速 0.08m/s 滑停后会到 0.51 → 立刻进线
+    /// 刹车;同样的面积、车没动 → 不进线。
+    #[test]
+    fn gate_engages_on_predicted_stop_point() {
+        let cfg = board_cfg();
+        let mut robot = RobotState::default();
+        let t0 = Instant::now();
+        let still = grab_hold(&mut robot, &obs_at(0.125, 0.0), 320, W, t0, &cfg);
+        assert!(!robot.gate.engaged, "面积 0.33 且车没动:还不够近");
+        let _ = still;
+        let mut robot = RobotState::default();
+        let _ = grab_hold(&mut robot, &obs_at(0.125, 0.08), 320, W, t0, &cfg);
+        assert!(
+            robot.gate.engaged,
+            "按 0.08m/s 滑停会到 {:.3}:现在就该刹",
+            0.125 - (0.08 * cfg.chassis.chase_brake_lag_s + 0.08 * 0.08 / 0.76)
+        );
+    }
+
+    /// 进线后要等车真正停住(300ms)才下爪;停在了带外偏远处不抓、放开门控再爬,并把预测
+    /// 滑行减半(下一次不会又停短)。
+    #[test]
+    fn grab_hold_settles_before_firing_and_rejects_short_stop() {
+        let cfg = board_cfg();
+        let mut robot = RobotState::default();
+        let t0 = Instant::now();
+        let obs = obs_at(0.106, 0.0); // 面积 0.46,带内
+        let h0 = grab_hold(&mut robot, &obs, 320, W, t0, &cfg);
+        assert!(robot.gate.engaged && !h0.fired, "刚进线:先不下爪");
+        let h1 = grab_hold(
+            &mut robot,
+            &obs,
+            320,
+            W,
+            t0 + Duration::from_millis(cfg.grab.grab_settle_ms - 50),
+            &cfg,
+        );
+        assert!(!h1.fired, "车还没停稳");
+        let h2 = grab_hold(
+            &mut robot,
+            &obs,
+            320,
+            W,
+            t0 + Duration::from_millis(cfg.grab.grab_settle_ms + 20),
+            &cfg,
+        );
+        assert!(h2.fired && !h2.short, "停稳后带内下爪");
+
+        // 进线时还带着速度(预测滑停面积 ≥ 0.44 才进线),停住后面积落在 0.405(带下沿之外):
+        // 不抓,门控放开,滑行预测减半。
+        let mut robot = RobotState::default();
+        let moving = obs_at(0.125, 0.08);
+        let t1 = Instant::now();
+        let _ = grab_hold(&mut robot, &moving, 320, W, t1, &cfg);
+        assert!(robot.gate.engaged, "带着速度进线");
+        let far = obs_at(0.113, 0.0);
+        let _ = grab_hold(&mut robot, &far, 320, W, t1 + Duration::from_millis(400), &cfg);
+        let h = grab_hold(&mut robot, &far, 320, W, t1 + Duration::from_millis(460), &cfg);
+        assert!(!h.fired && h.short, "偏远处不下爪");
+        assert!(!robot.gate.engaged, "门控放开,纵向闭环接着爬");
+        assert_eq!(robot.lead_scale, 0.5);
+    }
+
+    /// 近距目标连续性:近球面积一帧骤降 → 判为切到了远处小球;远处/小幅下降不算。
+    #[test]
+    fn target_switch_is_a_sudden_collapse_of_a_near_ball() {
+        assert!(is_target_switch(0.40, 0.033), "12-19 上午逐帧日志原值");
+        assert!(is_target_switch(0.52, 0.12));
+        assert!(!is_target_switch(0.10, 0.02), "上一帧本来就不近");
+        assert!(!is_target_switch(0.30, 0.10), "后退一帧的距离变化不到 4 倍");
+        assert!(!is_target_switch(0.30, 0.30));
+    }
+
+    /// 找桶起扫方向 = 投完球以来净转拍数的反推:选转得少的那一侧。没投过桶 → 沿用配置方向。
+    #[test]
+    fn bucket_search_hint_picks_the_shorter_side() {
+        let mut scan = ScanSearch::default();
+        assert_eq!(bucket_search_hint(&scan, 9), (None, 0), "开机第一次:桶方位未知");
+        scan.at_bucket();
+        assert_eq!(
+            bucket_search_hint(&scan, 9),
+            (Some(config::BucketSearchDirection::Left), 4),
+            "没转过:桶在正后方,半圈"
+        );
+        scan.net_steps = 2;
+        assert_eq!(
+            bucket_search_hint(&scan, 9),
+            (Some(config::BucketSearchDirection::Left), 2),
+            "左转了 2 拍:桶在左后半圈差 2 拍"
+        );
+        scan.net_steps = 5;
+        assert_eq!(
+            bucket_search_hint(&scan, 9),
+            (Some(config::BucketSearchDirection::Right), 1),
+            "左转了 5 拍:桶在右边 1 拍"
+        );
+        scan.net_steps = -3;
+        assert_eq!(
+            bucket_search_hint(&scan, 9),
+            (Some(config::BucketSearchDirection::Right), 2),
+            "右转了 3 拍:桶在右后方 2 拍"
+        );
+        scan.net_steps = 14;
+        assert_eq!(
+            bucket_search_hint(&scan, 9),
+            (Some(config::BucketSearchDirection::Right), 1),
+            "转过了一圈多:按整圈取余"
+        );
+    }
+
+    /// 定点扫描的节拍:起转一拍 → 至少两帧且满 dwell 时长的停稳 → 计一拍;每满 `move_every`
+    /// 拍挪一次车;看到目标 `stop` 之后清本轮计数,净转拍数(方向记忆)保留。
+    #[test]
+    fn scan_search_alternates_spin_and_dwell_and_counts_steps() {
+        let mut cfg = config::Config::default();
+        cfg.chassis.scan_spin_ms = 0;
+        cfg.chassis.scan_dwell_ms = 0;
+        let mut scan = ScanSearch::default();
+        scan.dir = 1;
+        let mut motor = Motor::mock();
+        let mut moves = Vec::new();
+        // 停稳时长按墙钟计(下限 1ms):每次调用之间真过 2ms。
+        let step = |scan: &mut ScanSearch, motor: &mut Motor, moves: &mut Vec<u8>| {
+            std::thread::sleep(Duration::from_millis(2));
+            scan.step(motor, Instant::now(), &cfg, (-32, 32), 3, |_, n| moves.push(n));
+        };
+        step(&mut scan, &mut motor, &mut moves); // 起转
+        assert!(scan.is_in_dwell(), "转完立刻进入停稳");
+        step(&mut scan, &mut motor, &mut moves); // 停稳第 1 帧
+        assert_eq!(scan.net_steps(), 0, "停稳不满两帧不计拍");
+        step(&mut scan, &mut motor, &mut moves); // 计第 1 拍并起转
+        assert_eq!((scan.net_steps(), scan.turn_steps()), (1, 1));
+        assert!(moves.is_empty(), "第 1 拍:还没到挪车的时候");
+        for _ in 0..4 {
+            step(&mut scan, &mut motor, &mut moves);
+        }
+        assert_eq!((scan.net_steps(), scan.turn_steps()), (3, 3), "每两帧一拍");
+        assert_eq!(moves, vec![1], "满 3 拍挪一次车");
+        for _ in 0..6 {
+            step(&mut scan, &mut motor, &mut moves);
+        }
+        assert_eq!((scan.net_steps(), scan.turn_steps()), (6, 6));
+        assert_eq!(moves, vec![1, 2], "再满 3 拍再挪一次");
+        scan.stop();
+        assert_eq!(
+            (scan.net_steps(), scan.turn_steps()),
+            (6, 0),
+            "看到目标:本轮清零,记忆保留"
+        );
+        assert!(!scan.is_in_dwell());
+    }
+
+    /// 右转扫描:两轮指令取左转的相反数,净转拍数记负。
+    #[test]
+    fn scan_search_mirrors_wheels_for_right_turns() {
+        assert_eq!(scan_wheels((-32, 32), 1), (-32, 32));
+        assert_eq!(scan_wheels((-32, 32), -1), (32, -32));
+        let mut cfg = config::Config::default();
+        cfg.chassis.scan_spin_ms = 0;
+        cfg.chassis.scan_dwell_ms = 0;
+        let mut scan = ScanSearch::default();
+        scan.dir = -1;
+        let mut motor = Motor::mock();
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(2));
+            scan.step(&mut motor, Instant::now(), &cfg, (-32, 32), 0, |_, _| {});
+        }
+        assert_eq!(scan.net_steps(), -1, "右转一拍:净转拍数为负");
+    }
+
+    /// 调试模式退出前把逐帧日志拷到 SD:整份拷过去并覆盖旧文件;源不存在时返回错误而不 panic。
+    #[test]
+    fn frame_log_is_copied_and_synced_at_exit() {
+        let base = std::env::temp_dir().join(format!("akars_logtest_{}", std::process::id()));
+        let src_dir = base.join("run");
+        let dst_dir = base.join("root");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+        let body = b"[detect] area=0.42\n";
+        let src = src_dir.join("akars.log");
+        std::fs::write(&src, body).unwrap();
+        std::fs::write(dst_dir.join("akars.log"), b"old").unwrap();
+        let n = copy_file_synced(src.to_str().unwrap(), dst_dir.to_str().unwrap()).unwrap();
+        assert_eq!(n as usize, body.len());
+        assert_eq!(std::fs::read(dst_dir.join("akars.log")).unwrap(), body);
+        assert!(
+            copy_file_synced(
+                src_dir.join("missing").to_str().unwrap(),
+                dst_dir.to_str().unwrap()
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -92,6 +92,25 @@ pub(crate) const BUCKET_DEPOSIT_BACKOFF_MS: u64 = 300;
 /// 连通域的最小面积（**全分辨率像素数**，色度网格上按采样率折算）。
 pub(crate) const BUCKET_MIN_AREA_FULLRES: i32 = 1000;
 
+// ── 第13次修改:对正再贴桶 + 定点扫桶 ──────────────────────────────────────
+// 贴桶时爪子离桶沿只有约 1cm 余量,斜着进去必然挂沿/把桶顶偏(12-19 下午:一次趋近桶心偏了
+// 138px 仍直冲,推着桶走了 4 秒;一次从侧后方贴桶,松爪后机械臂被桶沿带住)。所以桶面积比
+// ≥ 此值(约 0.6m 内)且桶心偏离中线超过 `BUCKET_ALIGN_TOL_PX` 时,先停住、原地转脉冲把桶心
+// 对到中线,再直线趋近。对正只做一次,超时就按现状继续(不许它在桶前原地磨蹭)。
+const BUCKET_ALIGN_AREA: f32 = 0.20;
+/// 到了这个面积(约 40cm 内)就不再原地转:举着球的爪子在车头前十几厘米,贴着桶转会被桶沿碰掉。
+const BUCKET_ALIGN_MAX_AREA: f32 = 0.40;
+const BUCKET_ALIGN_TOL_PX: i32 = 40;
+// 与扫桶同档(32 ≈ 31.8% PWM,实测确实转得起来):300ms 一拍约 40° → 100ms 约 13°。
+const BUCKET_ALIGN_TURN_SPEED: i32 = 32;
+/// 原地转脉冲时长 = 偏差(px) × 此值,夹在 60~260ms。
+const BUCKET_ALIGN_MS_PER_PX: f32 = 1.0;
+const BUCKET_ALIGN_SETTLE_MS: u64 = 250;
+const BUCKET_ALIGN_TIMEOUT_MS: u64 = 2500;
+/// 找桶满两圈没见桶:倒一下再扫(桶可能近到出了视野)。
+const BUCKET_SCAN_TURNS_BEFORE_MOVE: u16 = 2;
+const BUCKET_SCAN_REVERSE_MS: u64 = 600;
+
 /// 调参开关：AKARS_BUCKET_LOG=1 时每帧打印桶状态机的决策（默认关）。
 fn bucket_log() -> bool {
     std::env::var("AKARS_BUCKET_LOG").is_ok()
@@ -215,16 +234,26 @@ pub fn detect_bucket(
         layout.min_area_chroma(min_area_fullres),
     );
     let sample_count = layout.sample_count().max(1) as f32;
-    // 结合 31×28cm 塑料桶的外形与实心度挑出最佳候选：
-    // 剔除贯穿全屏宽的围挡/地板横带、沉底扁条、散碎图案与细长反光。
+    let color = config::get().bucket.bucket_color;
+    // 结合 31×28cm 塑料桶的外形/实心度与实测连通域纯红均值挑出最佳候选：
+    // 剔除贯穿全屏宽的围挡/地板横带、非纯正满屏泛红、沉底扁条、散碎图案与低饱和粉灰背景。
     let best = boxes
         .iter()
-        .filter(|b| {
+        .filter_map(|b| {
             let area_ratio = b.area as f32 / sample_count;
-            bucket_shape_valid(b, area_ratio, width, height, layout.sx, layout.sy)
+            if !bucket_shape_valid(b, area_ratio, width, height, layout.sx, layout.sy) {
+                return None;
+            }
+            let (mean_rgb, mean_hsv) =
+                sample_box_color(frame, width as usize, &layout, &mask, b);
+            if !bucket_color_valid(mean_rgb, mean_hsv, area_ratio, color) {
+                return None;
+            }
+            Some((b, mean_rgb, mean_hsv))
         })
-        .max_by_key(|b| b.area)?;
+        .max_by_key(|(b, _, _)| b.area)?;
 
+    let (best, mean_rgb, mean_hsv) = best;
     // 色度网格坐标 → 全分辨率坐标（横向恒定 ×2；纵向 I420 是 ×2、I422 是 ×1）。
     let x = best.x * layout.sx;
     let y = best.y * layout.sy;
@@ -232,7 +261,6 @@ pub fn detect_bucket(
     let h = best.h * layout.sy;
     let area_ratio = best.area as f32 / sample_count;
     let fill_ratio = best.area as f32 / ((best.w * best.h).max(1) as f32);
-    let (mean_rgb, mean_hsv) = sample_box_color(frame, width as usize, &layout, &mask, best);
     Some(BucketResult {
         area_ratio,
         cx: x + w / 2,
@@ -250,9 +278,12 @@ pub fn detect_bucket(
 /// 31×28cm 实心正红塑料桶的强硬几何外形校验（全分辨率 640×360 像素口径）：
 /// - 实心度（填充率 `area / (w*h)`）≥ 0.50：剔除散碎围挡图案、镂空条纹与噪点；
 /// - 紧凑长宽比 `w/h ∈ [0.55, 2.00]`：贴合 31×28cm 桶在远近各距离的真实投影；
-/// - 全屏横带一刀切：在 `area < 0.62`（桶尚未贴脸占满画面）时，凡左右同时贴边
-///   （`x ≤ 8 && x+w ≥ width-8`，如 Run 1 的 `bbox=(0,195,640,165)`）或沉底极扁
-///   （`y+h ≥ height-6 && w > 2.2*h`）的连通域直接剔除。
+/// - 全屏横带与满屏泛红围挡一刀切：
+///   1) 左右同时贴边（`x ≤ 8 && x+w ≥ width-8`）在 `area < 0.62` 时直接剔除；
+///   2) 四边同时贴边（满屏 `(0,0,640,360)`）仅在极近贴桶 `area ≥ 0.88 && fill ≥ 0.90` 时放行
+///      （实测 3/3 满屏真投桶均为 `area=0.998..1.000, fill=1.00`，而 Run 1 全部 7 次误投围挡
+///      均为 `area=0.629..0.787, fill=0.63..0.79`）；
+///   3) 沉底极扁（`y+h ≥ height-6 && w > 2.2*h`）直接剔除。
 fn bucket_shape_valid(
     b: &BucketBox,
     area_ratio: f32,
@@ -276,17 +307,55 @@ fn bucket_shape_valid(
     if !(0.55..=2.00).contains(&aspect) {
         return false;
     }
-    if area_ratio < 0.62 {
-        let full_width_band = x <= 8 && x + w >= full_w - 8;
-        let bottom_flat_band = y + h >= full_h - 6 && wf > 2.2 * hf;
-        if full_width_band || bottom_flat_band {
+    let full_width_band = x <= 8 && x + w >= full_w - 8;
+    let bottom_flat_band = y + h >= full_h - 6 && wf > 2.2 * hf;
+    if bottom_flat_band {
+        return false;
+    }
+    if full_width_band {
+        if area_ratio < 0.62 {
+            return false;
+        }
+        let full_screen = y <= 8 && y + h >= full_h - 8;
+        if full_screen && (area_ratio < 0.88 || fill < 0.90) {
             return false;
         }
     }
     true
 }
 
-/// 统计命中连通域内像素的均值 `(R,G,B)` 与 `(H,S,V)`，供黑匣子 X 射线定位误检源。
+/// 基于实车 4 次成功投桶（41 帧远/中/近/手持）标定的连通域纯红二次校验：
+/// - 任意距离真桶均值恒满足：`S ≥ 145`、`R-G ≥ 65`、`R-B ≥ 75`、`G/R ≤ 0.50`、`B/R ≤ 0.42`；
+/// - 彻底剔除低饱和肤色/粉红反光/浅红杂物（`S=96..135`, `G=77..153`, `R-B≤70`）；
+/// - 近距大面积（`area ≥ 0.58`）额外收紧纯红门限（`R-G ≥ 170, G ≤ 65, B ≤ 55`），
+///   将 Run 1 残余非满屏大面积偏橙红围挡与真实贴桶正红（`R-G=178..225`）彻底分开。
+fn bucket_color_valid(
+    mean_rgb: (u8, u8, u8),
+    mean_hsv: (i32, i32, i32),
+    area_ratio: f32,
+    color: config::BucketColor,
+) -> bool {
+    match color {
+        config::BucketColor::Red => {
+            let (r, g, b) = (mean_rgb.0 as i32, mean_rgb.1 as i32, mean_rgb.2 as i32);
+            let mean_s = mean_hsv.1;
+            if mean_s < 145 || (r - g) < 65 || (r - b) < 75 {
+                return false;
+            }
+            if g * 100 > r * 50 || b * 100 > r * 42 {
+                return false;
+            }
+            if area_ratio >= 0.58 && ((r - g) < 170 || g > 65 || b > 55) {
+                return false;
+            }
+            true
+        }
+        config::BucketColor::Blue | config::BucketColor::Green => true,
+    }
+}
+
+/// 统计命中连通域内像素的精确 `(R,G,B)` 均值与圆周 `(H,S,V)` 均值（直接由 `yuv_to_rgb`
+/// 聚合，消除二次 HSV→RGB 舍入偏移及红色跨 0/360 接缝线性平均失真）。
 fn sample_box_color(
     frame: &[u8],
     width: usize,
@@ -299,66 +368,68 @@ fn sample_box_color(
     let y0 = b.y.max(0) as usize;
     let x1 = (b.x + b.w).min(layout.cw).max(0) as usize;
     let y1 = (b.y + b.h).min(layout.ch).max(0) as usize;
-    let (mut sr, mut sg, mut sb, mut sh, mut ss, mut sv, mut n) =
-        (0u64, 0u64, 0u64, 0i64, 0i64, 0i64, 0u64);
+    let (mut sr, mut sg, mut sb, mut ss, mut sv, mut n) = (0u64, 0u64, 0u64, 0i64, 0i64, 0u64);
+    let (mut sum_cos, mut sum_sin) = (0.0f32, 0.0f32);
     for cy in y0..y1 {
         for cx in x0..x1 {
             if mask[cy * cw + cx] == 0 {
                 continue;
             }
-            let (h, s, v) = sample_hsv(frame, width, layout, cx, cy);
-            let (r, g, bl) = hsv_to_approx_rgb(h, s, v);
+            let ((r, g, bl), (h, s, v)) = sample_pixel_color(frame, width, layout, cx, cy);
             sr += r as u64;
             sg += g as u64;
             sb += bl as u64;
-            sh += h as i64;
             ss += s as i64;
             sv += v as i64;
+            if s > 0 {
+                let rad = (h as f32).to_radians();
+                sum_cos += rad.cos();
+                sum_sin += rad.sin();
+            }
             n += 1;
         }
     }
     if n == 0 {
         return ((0, 0, 0), (0, 0, 0));
     }
+    let mean_h = if sum_cos.hypot(sum_sin) > 1e-4 {
+        (sum_sin.atan2(sum_cos).to_degrees().rem_euclid(360.0)).round() as i32 % 360
+    } else {
+        0
+    };
     (
         (
             (sr / n).min(255) as u8,
             (sg / n).min(255) as u8,
             (sb / n).min(255) as u8,
         ),
-        ((sh / n as i64) as i32, (ss / n as i64) as i32, (sv / n as i64) as i32),
+        (mean_h, (ss / n as i64) as i32, (sv / n as i64) as i32),
     )
 }
 
-fn hsv_to_approx_rgb(h: i32, s: i32, v: i32) -> (u8, u8, u8) {
-    if s <= 0 || v <= 0 {
-        let g = v.clamp(0, 255) as u8;
-        return (g, g, g);
+/// 取单个色度采样点的直接 `(R,G,B)` 与 `(H,S,V)`，保证检测掩膜与连通域均值色彩同源。
+fn sample_pixel_color(
+    frame: &[u8],
+    width: usize,
+    layout: &ChromaLayout,
+    cx: usize,
+    cy: usize,
+) -> ((u8, u8, u8), (i32, i32, i32)) {
+    let idx = cy * layout.cw as usize + cx;
+    let u = frame[layout.u_off + idx];
+    let v = frame[layout.v_off + idx];
+
+    let (mut sum, mut n) = (0u32, 0u32);
+    for dy in 0..layout.sy as usize {
+        let row = cy * layout.sy as usize + dy;
+        for dx in 0..layout.sx as usize {
+            sum += frame[row * width + cx * layout.sx as usize + dx] as u32;
+            n += 1;
+        }
     }
-    let h = h.rem_euclid(360) as f32;
-    let s = (s as f32 / 255.0).clamp(0.0, 1.0);
-    let v = (v as f32).clamp(0.0, 255.0);
-    let c = v * s;
-    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
-    let m = v - c;
-    let (r1, g1, b1) = if h < 60.0 {
-        (c, x, 0.0)
-    } else if h < 120.0 {
-        (x, c, 0.0)
-    } else if h < 180.0 {
-        (0.0, c, x)
-    } else if h < 240.0 {
-        (0.0, x, c)
-    } else if h < 300.0 {
-        (x, 0.0, c)
-    } else {
-        (c, 0.0, x)
-    };
-    (
-        (r1 + m).round().clamp(0.0, 255.0) as u8,
-        (g1 + m).round().clamp(0.0, 255.0) as u8,
-        (b1 + m).round().clamp(0.0, 255.0) as u8,
-    )
+    let rgb = yuv_to_rgb((sum / n) as u8, u, v);
+    let hsv = rgb2hsv(rgb.0, rgb.1, rgb.2);
+    (rgb, hsv)
 }
 
 /// 追桶阶段抽样写黑匣子日志的节流计数（每 8 帧记 1 行）。
@@ -432,20 +503,7 @@ fn sample_hsv(
     cx: usize,
     cy: usize,
 ) -> (i32, i32, i32) {
-    let idx = cy * layout.cw as usize + cx;
-    let u = frame[layout.u_off + idx];
-    let v = frame[layout.v_off + idx];
-
-    let (mut sum, mut n) = (0u32, 0u32);
-    for dy in 0..layout.sy as usize {
-        let row = cy * layout.sy as usize + dy;
-        for dx in 0..layout.sx as usize {
-            sum += frame[row * width + cx * layout.sx as usize + dx] as u32;
-            n += 1;
-        }
-    }
-    let (r, g, b) = yuv_to_rgb((sum / n) as u8, u, v);
-    rgb2hsv(r, g, b)
+    sample_pixel_color(frame, width, layout, cx, cy).1
 }
 
 /// 逐采样点判目标色，生成 0/1 掩膜。
@@ -609,17 +667,18 @@ fn color_preset(color: config::BucketColor) -> ColorPreset {
             min_val: 50,
             guard: ChromaGuard::LowU(120),
         },
-        // 红桶观察态宽窗口（接近原版 race 分支）：H≥340 或 H≤18，S≥85，V≥55，LowV(120) 无损早退；
-        // 不再附加 B-G≤28 限制，避免廉价 USB 相机白平衡偏暖或塑料反光偏品红时误杀真红桶，
-        // 由 bucket_shape_valid 强硬剔除全屏横带/沉底扁条/散碎围挡。
+        // 基于实车 4 次成功投桶（41 帧远/中/近/手持）实测正红塑料桶标定：
+        // 像素级收紧至 H∈[342,360]∪[0,16], S≥120, V≥60（LowV(130) 无损早退），
+        // 配合 detect_bucket 内的连通域纯红均值校验（S≥155, R-G≥65, R-B≥75, G/R≤0.50, B/R≤0.42），
+        // 稳定覆盖远/中/贴脸真实正红桶，同时从源头滤除粉红反光/肤色/低饱和围挡杂讯。
         config::BucketColor::Red => ColorPreset {
             name: "red",
-            hue_min: 340,
-            hue_max: 18,
+            hue_min: 342,
+            hue_max: 16,
             wrap: true,
-            min_sat: 85,
-            min_val: 55,
-            guard: ChromaGuard::LowV(120),
+            min_sat: 120,
+            min_val: 60,
+            guard: ChromaGuard::LowV(130),
         },
         // 绿窗居中于 120:上界 160 把青(180)挡在外面,下界 80 与网球的黄绿(55~70)
         // 留出间隔 —— 手里夹着的那颗球不会被当成桶。
@@ -770,9 +829,34 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
 // ── 状态机 ────────────────────────────────────────────────────────────────
 
 /// 找桶原地旋转两轮目标速度：`search_direction` 叠加 `[chassis] turn_reverse` 极性镜像。
+#[cfg(test)]
 fn search_wheels(cfg: &config::BucketConfig, polarity: i32) -> (i32, i32) {
-    let dir = cfg.search_direction.motor_sign() * polarity;
+    search_wheels_with_dir(cfg, cfg.search_direction, polarity)
+}
+
+fn search_wheels_with_dir(
+    cfg: &config::BucketConfig,
+    search_dir: config::BucketSearchDirection,
+    polarity: i32,
+) -> (i32, i32) {
+    let dir = search_dir.motor_sign() * polarity;
     (dir * cfg.search_speed, -dir * cfg.search_speed)
+}
+
+/// 逐帧轮速斜坡限速（每帧单轮最多变化 `max_step` cmd），把起转/停转/大转向切换
+/// 变成连续平滑过渡，消除底盘左右急冲与反向顿挫。
+fn slew_drive(prev: (i32, i32), target: (i32, i32), max_step: i32) -> (i32, i32) {
+    let step = max_step.max(1);
+    let next_l = prev.0 + (target.0 - prev.0).clamp(-step, step);
+    let next_r = prev.1 + (target.1 - prev.1).clamp(-step, step);
+    (next_l, next_r)
+}
+
+/// 扫桶阶段判定是否仅为画面左右边沿刚露头的小碎片（如 Run 3 实测 5 次 `x=0, area=0.03..0.06`
+/// 刚露头就急刹锁死随即 `lost>10`）：跳过边缘小碎片让车身继续顺滑转过半拍，待桶完整入画再稳锁。
+fn is_edge_sliver(r: &BucketResult, full_w: i32) -> bool {
+    let touches_lr = r.x <= 8 || r.x + r.w >= full_w - 8;
+    touches_lr && r.area_ratio < 0.14
 }
 
 /// 放球后的倒退阶段。`then_home = true` 时退开后再收臂，否则退完即结束。
@@ -824,6 +908,16 @@ pub enum BucketPhase {
     Backoff { until: Instant, then_home: bool },
 }
 
+/// 趋近前原地对正的状态(`BUCKET_ALIGN_*`)。
+#[derive(Clone, Copy, Debug, Default)]
+struct AlignState {
+    /// 已对正(或超时放弃),之后不再停。
+    done: bool,
+    since: Option<Instant>,
+    /// 原地转脉冲之后的静置截止时刻。
+    until: Option<Instant>,
+}
+
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
 #[derive(Clone, Copy, Debug)]
 pub struct BucketTrack {
@@ -832,6 +926,22 @@ pub struct BucketTrack {
     confirm: i32,
     /// 连续看不到桶的帧数（趋近中用它决定退回搜索）。
     lost: i32,
+    /// 趋近中连续达到 `area_deposit` 的帧数（配 `deposit_confirm_frames` 防单帧误投）。
+    deposit_confirm: i32,
+    /// 趋近阶段桶中心 `cx` 的平滑 EMA，抑制单帧红桶框抖动引发的左右发飘。
+    cx_ema: Option<f32>,
+    /// 上一帧下发到左右轮的驱动指令，用于平滑趋近斜坡。
+    prev_drive: (i32, i32),
+    /// 找桶的定点扫描("转一拍、停一拍");方向记忆在 `robot.rs` 的 `ScanSearch`,这里只管扫。
+    scan: crate::robot::ScanSearch,
+    /// 上层按方向记忆预计还有几拍转到桶的方位(仅日志用)。
+    expect_steps: u16,
+    /// 趋近前原地对正的状态。
+    align: AlignState,
+    /// 可选上层规划器指定的搜索方向覆盖（None 时沿用配置文件 `search_direction`）。
+    search_dir_override: Option<config::BucketSearchDirection>,
+    /// 可选上层规划器选定的目标桶 ID（0 或 1，供 1~2 桶日志/锚点追踪）。
+    target_bucket_id: Option<usize>,
 }
 
 impl Default for BucketTrack {
@@ -840,6 +950,14 @@ impl Default for BucketTrack {
             phase: BucketPhase::Idle,
             confirm: 0,
             lost: 0,
+            deposit_confirm: 0,
+            cx_ema: None,
+            prev_drive: (0, 0),
+            scan: crate::robot::ScanSearch::default(),
+            expect_steps: 0,
+            align: AlignState::default(),
+            search_dir_override: None,
+            target_bucket_id: None,
         }
     }
 }
@@ -847,29 +965,58 @@ impl Default for BucketTrack {
 impl BucketTrack {
     /// 抓到球之后进入：开始找桶。调用方此时夹爪闭合、球在手上。
     pub fn start(&mut self) {
+        self.start_with_hint(None, None, 0);
+    }
+
+    /// `expect_steps` 是上层按方向记忆给的"预计几拍转到桶的方位"，只进日志。
+    pub fn start_with_hint(
+        &mut self,
+        bucket_id: Option<usize>,
+        dir: Option<config::BucketSearchDirection>,
+        expect_steps: u16,
+    ) {
         self.phase = BucketPhase::Find;
         self.confirm = 0;
         self.lost = 0;
+        self.deposit_confirm = 0;
+        self.cx_ema = None;
+        self.prev_drive = (0, 0);
+        self.expect_steps = expect_steps;
+        self.align = AlignState::default();
+        // 先看清眼前再起转:抓完球车本来是停着的,停稳"至少两帧"这一条就够了,不再额外等。
+        self.scan.stop();
+        self.scan.look_first(0);
+        self.search_dir_override = dir;
+        self.target_bucket_id = bucket_id;
+        let eff_dir = dir.unwrap_or(config::get().bucket.search_direction);
         crate::robot::blackbox_log(&format!(
-            "[bucket] start color={:?} dir={:?} backoff_first={}",
+            "[bucket] start color={:?} dir={:?} bkt={:?} expect={} backoff_first={}",
             config::get().bucket.bucket_color,
-            config::get().bucket.search_direction,
+            eff_dir,
+            bucket_id,
+            expect_steps,
             config::get().bucket.backoff_before_home,
         ));
     }
 
-    /// 抓到球抬臂完成后立刻启动左转扫桶：在第 0 毫秒直接下发旋转指令，不等下一帧视觉推理完才起转。
+    /// 抓到球抬臂完成后立刻进入扫桶:先停住看一帧,下一帧还没看到才起转。
     pub fn start_and_search(&mut self, motor: &mut Motor) {
-        self.start();
-        let cfg = config::get().bucket;
-        let (l, r) = search_wheels(&cfg, turn_polarity());
-        motor.drive(l, r);
-        crate::robot::blackbox_log(&format!(
-            "[bucket] immediate spin {} L={} R={}",
-            cfg.search_direction.label(),
-            l,
-            r
-        ));
+        self.start_and_search_with_hint(motor, None, None, 0);
+    }
+
+    pub fn start_and_search_with_hint(
+        &mut self,
+        motor: &mut Motor,
+        bucket_id: Option<usize>,
+        dir: Option<config::BucketSearchDirection>,
+        expect_steps: u16,
+    ) {
+        self.start_with_hint(bucket_id, dir, expect_steps);
+        motor.hard_stop();
+    }
+
+    pub fn active_bucket_id(&self) -> Option<usize> {
+        self.target_bucket_id
     }
 
     /// 桶流程是不是正在进行（主循环据此决定走不走拷贝路径）。
@@ -892,11 +1039,56 @@ impl BucketTrack {
         self.lost
     }
 
+    /// 趋近途中桶心还偏离中线:停住,用原地转脉冲把它对到中线,再继续直线趋近(见 `BUCKET_ALIGN_*`)。
+    /// 返回 `true` = 这一帧在对正/静置,只刹车,调用方不要再发趋近指令。
+    fn align_offcenter(&mut self, motor: &mut Motor, now: Instant, off: i32, area: f32) -> bool {
+        if self.align.done || area < BUCKET_ALIGN_AREA || area >= BUCKET_ALIGN_MAX_AREA {
+            return false;
+        }
+        if let Some(until) = self.align.until {
+            motor.hard_stop();
+            if now < until {
+                return true;
+            }
+            self.align.until = None;
+        }
+        if off.abs() <= BUCKET_ALIGN_TOL_PX {
+            self.align.done = true;
+            crate::robot::blackbox_log(&format!(
+                "[bucket] aligned off={off} area={area:.3} -> approach"
+            ));
+            return false;
+        }
+        let since = *self.align.since.get_or_insert(now);
+        if now.duration_since(since) >= Duration::from_millis(BUCKET_ALIGN_TIMEOUT_MS) {
+            self.align.done = true;
+            crate::robot::blackbox_log(&format!(
+                "[bucket] align timeout off={off} area={area:.3} -> approach anyway"
+            ));
+            return false;
+        }
+        // 偏差为正 = 桶在右边 → 右转(左轮正、右轮负),与趋近的比例差速同号。
+        let turn = BUCKET_ALIGN_TURN_SPEED * turn_polarity() * off.signum();
+        let ms = (off.unsigned_abs() as f32 * BUCKET_ALIGN_MS_PER_PX).clamp(60.0, 260.0) as u64;
+        crate::robot::drive_for(motor, turn, -turn, ms);
+        motor.hard_stop();
+        self.prev_drive = (0, 0);
+        self.align.until = Some(Instant::now() + Duration::from_millis(BUCKET_ALIGN_SETTLE_MS));
+        crate::robot::blackbox_log(&format!(
+            "[bucket] align off={off} area={area:.3} -> pivot {ms}ms"
+        ));
+        true
+    }
+
     /// 收尾：清干净状态并把控制权交回追球。
     fn finish(&mut self) -> BucketOutcome {
         self.phase = BucketPhase::Idle;
         self.confirm = 0;
         self.lost = 0;
+        self.deposit_confirm = 0;
+        self.cx_ema = None;
+        self.prev_drive = (0, 0);
+        self.scan.stop();
         crate::robot::blackbox_log("[bucket] done -> back to chase");
         if bucket_log() {
             eprintln!("[bucket] done -> back to chase");
@@ -1040,14 +1232,20 @@ impl BucketTrack {
 
             BucketPhase::Find => {
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
-                    Some(r) => {
+                    Some(r) if !is_edge_sliver(&r, width) => {
                         self.confirm += 1;
                         self.lost = 0;
+                        self.deposit_confirm = 0;
+                        self.cx_ema = None;
+                        self.prev_drive = (0, 0);
+                        self.scan.stop();
                         // 确认期内立刻刹稳（双保险 STOP+BRAKE），别边转边确认或滑行过头。
                         motor.hard_stop();
                         if self.confirm >= cfg.confirm_frames {
                             self.phase = BucketPhase::Approaching;
                             self.confirm = 0;
+                            self.align = AlignState::default();
+                            self.cx_ema = Some(r.cx as f32);
                             if bucket_log() {
                                 eprintln!(
                                     "[bucket] confirmed, area={:.3} -> approach",
@@ -1078,26 +1276,55 @@ impl BucketTrack {
                             );
                         }
                     }
-                    None => {
+                    seen_opt => {
+                        let edge_sliver = seen_opt.is_some();
+                        // 刚看到过一眼又漏了:多半是那一拍还没停稳,先再看一拍,别转走。
+                        if self.confirm > 0 {
+                            self.scan
+                                .look_first(full_cfg.chassis.scan_dwell_ms.max(1));
+                        }
                         self.confirm = 0;
-                        self.lost += 1;
-                        // 方向由 `[bucket] search_direction` 指定，并经过 `[chassis] turn_reverse` 极性镜像。
-                        let (l, rr) = search_wheels(&cfg, turn_polarity());
-                        motor.drive(l, rr);
-                        if self.lost == 1 || self.lost % 12 == 0 {
+                        if !edge_sliver {
+                            self.lost += 1;
+                        }
+                        // 方向由上层规划提示或 `[bucket] search_direction` 指定，并经过 `[chassis] turn_reverse` 极性镜像。
+                        // 定点扫描("转一拍、停一拍"):连续快转时 1m 外的桶在运动模糊里一次都检不出
+                        // (12-19 下午:离桶 1.2m 连转 5 圈、耗时 27.5s),车停住的那两帧才可靠。
+                        let eff_dir = self.search_dir_override.unwrap_or(cfg.search_direction);
+                        self.scan.dir = if matches!(eff_dir, config::BucketSearchDirection::Left) {
+                            1
+                        } else {
+                            -1
+                        };
+                        let (tl, tr) = search_wheels_with_dir(
+                            &cfg,
+                            config::BucketSearchDirection::Left,
+                            turn_polarity(),
+                        );
+                        let back = -full_cfg.chassis.backward_speed.max(20);
+                        let move_every =
+                            BUCKET_SCAN_TURNS_BEFORE_MOVE * full_cfg.chassis.scan_steps_per_turn.max(2) as u16;
+                        self.scan.step(motor, now, &full_cfg, (tl, tr), move_every, |m, n| {
                             crate::robot::blackbox_log(&format!(
-                                "[bucket] find spin {} lost={} L={} R={}",
-                                cfg.search_direction.label(),
+                                "[bucket] scan: no bucket after {} turns -> reverse {}ms (#{n})",
+                                BUCKET_SCAN_TURNS_BEFORE_MOVE, BUCKET_SCAN_REVERSE_MS
+                            ));
+                            crate::robot::drive_for(m, back, back, BUCKET_SCAN_REVERSE_MS);
+                        });
+                        if !edge_sliver && (self.lost == 1 || self.lost % 12 == 0) {
+                            crate::robot::blackbox_log(&format!(
+                                "[bucket] find scan {} lost={} step={}",
+                                eff_dir.label(),
                                 self.lost,
-                                l,
-                                rr
+                                self.scan.turn_steps()
                             ));
                         }
                         if bucket_log() {
                             eprintln!(
-                                "[bucket] find: searching {}, lost={}",
-                                cfg.search_direction.label(),
-                                self.lost
+                                "[bucket] find: scanning {}, lost={} sliver={}",
+                                eff_dir.label(),
+                                self.lost,
+                                edge_sliver
                             );
                         }
                     }
@@ -1109,23 +1336,25 @@ impl BucketTrack {
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
                     None => {
                         self.lost += 1;
+                        self.deposit_confirm = 0;
+                        self.cx_ema = None;
+                        self.align.until = None;
+                        self.prev_drive = (0, 0);
+                        // 丢失期间一律刹稳等桶重现:既不盲冲,也不盲转 —— 转到哪儿由扫描拍决定。
+                        motor.hard_stop();
                         if self.lost > cfg.lost_frames {
                             self.phase = BucketPhase::Find;
                             self.confirm = 0;
-                            let (l, rr) = search_wheels(&cfg, turn_polarity());
-                            motor.drive(l, rr);
+                            // 先看一眼眼前,再继续定点扫。
+                            self.scan
+                                .look_first(full_cfg.chassis.scan_dwell_ms.max(1));
                             crate::robot::blackbox_log(&format!(
-                                "[bucket] approach lost>{}, resume spin {}",
+                                "[bucket] approach lost>{}, resume scan {}",
                                 cfg.lost_frames,
-                                cfg.search_direction.label()
+                                self.search_dir_override
+                                    .unwrap_or(cfg.search_direction)
+                                    .label()
                             ));
-                        } else if self.lost >= 4 {
-                            // 连续 4 帧没看到桶（可能转偏/擦肩）不等满 10 帧，提前恢复左转扫桶。
-                            let (l, rr) = search_wheels(&cfg, turn_polarity());
-                            motor.drive(l, rr);
-                        } else {
-                            // 短暂丢失 1~3 帧：刹稳等桶重现，别盲冲。
-                            motor.hard_stop();
                         }
                         if bucket_log() {
                             eprintln!("[bucket] approach: lost {}/{}", self.lost, cfg.lost_frames);
@@ -1133,39 +1362,62 @@ impl BucketTrack {
                     }
                     Some(r) => {
                         self.lost = 0;
-                        if r.area_ratio >= cfg.area_deposit {
-                            self.phase = BucketPhase::Braking {
-                                until: now + Duration::from_millis(cfg.brake_ms),
-                            };
-                            motor.hard_stop();
-                            if bucket_log() {
-                                eprintln!(
-                                    "[bucket] area={:.3} -> brake {}ms",
-                                    r.area_ratio, cfg.brake_ms
-                                );
+                        let cx_smooth = match self.cx_ema {
+                            Some(prev) => {
+                                let next = prev + 0.50 * (r.cx as f32 - prev);
+                                self.cx_ema = Some(next);
+                                next.round() as i32
                             }
-                            crate::robot::blackbox_log(&format!(
-                                "[bucket] deposit trigger area={:.3} cx={} cy={} bbox=({},{},{},{}) fill={:.2} rgb=({},{},{}) -> brake {}ms",
-                                r.area_ratio,
-                                r.cx,
-                                r.cy,
-                                r.x,
-                                r.y,
-                                r.w,
-                                r.h,
-                                r.fill_ratio,
-                                r.mean_rgb.0,
-                                r.mean_rgb.1,
-                                r.mean_rgb.2,
-                                cfg.brake_ms,
-                            ));
+                            None => {
+                                self.cx_ema = Some(r.cx as f32);
+                                r.cx
+                            }
+                        };
+                        // 桶心还偏离中线:先停住原地对正再直线趋近(对正/静置帧只刹车)。
+                        if self.align_offcenter(motor, now, cx_smooth - width / 2, r.area_ratio) {
+                            return BucketOutcome::Busy;
+                        }
+                        if r.area_ratio >= cfg.area_deposit {
+                            self.deposit_confirm += 1;
+                            self.prev_drive = (0, 0);
+                            motor.hard_stop();
+                            if self.deposit_confirm >= cfg.deposit_confirm_frames.max(1) {
+                                self.phase = BucketPhase::Braking {
+                                    until: now + Duration::from_millis(cfg.brake_ms),
+                                };
+                                self.deposit_confirm = 0;
+                                if bucket_log() {
+                                    eprintln!(
+                                        "[bucket] area={:.3} -> brake {}ms",
+                                        r.area_ratio, cfg.brake_ms
+                                    );
+                                }
+                                crate::robot::blackbox_log(&format!(
+                                    "[bucket] deposit trigger area={:.3} cx={} cy={} bbox=({},{},{},{}) fill={:.2} rgb=({},{},{}) -> brake {}ms",
+                                    r.area_ratio,
+                                    r.cx,
+                                    r.cy,
+                                    r.x,
+                                    r.y,
+                                    r.w,
+                                    r.h,
+                                    r.fill_ratio,
+                                    r.mean_rgb.0,
+                                    r.mean_rgb.1,
+                                    r.mean_rgb.2,
+                                    cfg.brake_ms,
+                                ));
+                            }
                         } else {
-                            let (l, rr) = bucket_approach_command(
+                            self.deposit_confirm = 0;
+                            let (tl, tr) = bucket_approach_command(
                                 r.area_ratio,
-                                r.cx,
+                                cx_smooth,
                                 width / 2,
                                 turn_polarity(),
                             );
+                            let (l, rr) = slew_drive(self.prev_drive, (tl, tr), 18);
+                            self.prev_drive = (l, rr);
                             motor.drive(l, rr);
                             if bucket_should_blackbox_log() {
                                 crate::robot::blackbox_log(&format!(
@@ -1313,53 +1565,164 @@ mod tests {
         }
     }
 
-    /// 红窗横跨 0/360 接缝，观察态放宽为 [340..360] ∪ [0..18]（S≥85, V≥55），
-    /// 兼容低成本 USB 相机白平衡偏暖（H=13~18）或塑料反光轻微偏品红（H=340~349）。
+    /// 红窗横跨 0/360 接缝，按实车 4 次成功投桶标定为 [342..360] ∪ [0..16]（S≥120, V≥60），
+    /// 兼顾真实正红塑料桶的轻微白平衡偏暖（H=10..16）与塑料反光轻微偏品红（H=342..359），
+    /// 同时挡住低饱和肤色/粉灰反光。
     #[test]
     fn red_window_wraps_across_the_hue_seam() {
         let red = color_preset(config::BucketColor::Red);
         assert!(red.wrap);
-        for h in [340, 345, 355, 359, 0, 6, 12, 18] {
-            assert!(red.matches(h, 255, 255), "红桶观察窗该收下 H={h}");
+        for h in [342, 345, 355, 359, 0, 6, 12, 16] {
+            assert!(red.matches(h, 255, 255), "红桶标定窗该收下 H={h}");
         }
-        for h in [19, 25, 30, 60, 120, 200, 240, 300, 330, 339] {
-            assert!(!red.matches(h, 255, 255), "红桶观察窗不该收非红 H={h}");
+        for h in [17, 25, 30, 60, 120, 200, 240, 300, 330, 341] {
+            assert!(!red.matches(h, 255, 255), "红桶标定窗不该收非红 H={h}");
         }
-        assert!(!red.matches(0, 84, 255), "低于 S=85 的低饱和暖灰反光不该收");
-        assert!(!red.matches(0, 255, 54), "低于 V=55 的过暗阴影不该收");
-        assert!(red.matches(15, 85, 55), "边界值 H=15,S=85,V=55 应通过");
+        assert!(!red.matches(0, 119, 255), "低于 S=120 的低饱和粉灰反光不该收");
+        assert!(!red.matches(0, 255, 59), "低于 V=60 的过暗阴影不该收");
+        assert!(red.matches(15, 120, 60), "边界值 H=15,S=120,V=60 应通过");
     }
 
-    /// 取消 B-G≤28 后，白平衡偏暖或带轻微品红反光的正红塑料桶均能通过红窗，
-    /// 同时高色相木地板/灰地板/网球仍被拦截。
+    /// 实测正红塑料桶（Run 1 手持 + Run 2/3 4 次成功投桶 41 帧远/中/近样本）双层判据回归测试：
+    /// 100% 放行真实红桶，100% 拦截 Run 1 全部 7 次满屏误投围挡与粉红/肤色/背景杂讯。
     #[test]
     fn red_observation_window_keeps_shifted_red_bucket_and_rejects_non_red() {
         let red = color_preset(config::BucketColor::Red);
-        for rgb in [
-            (220, 30, 30),
-            (160, 20, 20),
-            (230, 55, 45),
-            (170, 50, 72), // 轻微品红反光（B-G=+22, H≈349）
-            (165, 65, 48), // 略偏暖橙（H≈15）
+        // 真实正红塑料桶样本（覆盖远/中/贴脸/手持，含白平衡微偏品红与微偏暖橙）
+        for (label, rgb, area) in [
+            ("Run1 手持 60cm", (154, 44, 15), 0.100),
+            ("Run1 手持 40cm", (150, 33, 7), 0.110),
+            ("Run2 远距微偏冷", (150, 51, 54), 0.156),
+            ("Run2 中距反光", (228, 71, 67), 0.307),
+            ("Run2 投桶1 满屏", (229, 8, 20), 0.999),
+            ("Run2 远距暗角", (141, 69, 57), 0.070),
+            ("Run2 投桶2 满屏", (239, 14, 32), 1.000),
+            ("Run3 中距偏暖", (229, 58, 50), 0.254),
+            ("Run3 投桶3 近距", (239, 61, 49), 0.670),
+            ("Run3 投桶4 满屏", (220, 29, 22), 0.998),
         ] {
             let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
             assert!(
                 red.matches(h, s, v),
-                "真实色偏红桶 {rgb:?} (H={h},S={s},V={v}) 应通过观察窗"
+                "真实红桶 {label} {rgb:?} (H={h},S={s},V={v}) 应通过像素红窗"
+            );
+            assert!(
+                bucket_color_valid(rgb, (h, s, v), area, config::BucketColor::Red),
+                "真实红桶 {label} {rgb:?} (area={area}) 应通过连通域纯红校验"
             );
         }
-        for (label, rgb) in [
-            ("暖木地板", (180, 120, 70)),
-            ("灰地板", (150, 145, 140)),
-            ("网球", (210, 190, 40)),
-            ("纯品红", (200, 45, 145)),
+        // 实测误检样本（Run 1 满屏泛红围挡 + 粉红/肤色/背景杂讯）必须被连通域纯红校验拒绝
+        for (label, rgb, area) in [
+            ("Run1 满屏误投1", (171, 59, 50), 0.629),
+            ("Run1 满屏误投2", (205, 75, 66), 0.661),
+            ("Run1 满屏误投3", (187, 61, 47), 0.742),
+            ("Run1 满屏误投4", (241, 77, 76), 0.780),
+            ("Run1 满屏误投5", (198, 91, 70), 0.638),
+            ("Run1 满屏误投6", (215, 63, 51), 0.787),
+            ("Run1 粉红背景墙", (176, 94, 101), 0.008),
+            ("Run2 肤色/木地板", (169, 108, 92), 0.030),
+            ("Run2 粉白高光", (253, 153, 158), 0.030),
+            ("Run1 远距杂点", (85, 45, 33), 0.030),
         ] {
             let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
             assert!(
-                !red.matches(h, s, v),
-                "{label} {rgb:?} (H={h},S={s},V={v}) 不应被判成红桶"
+                !bucket_color_valid(rgb, (h, s, v), area, config::BucketColor::Red),
+                "实测误检 {label} {rgb:?} (H={h},S={s},V={v}, area={area}) 必须被拒绝"
             );
         }
+    }
+
+    /// 满屏 4 边贴边围挡（area=0.63..0.79, fill=0.63..0.79）必须被拒绝，
+    /// 真实贴脸满屏红桶（area=0.998..1.000, fill=1.00）必须放行。
+    #[test]
+    fn full_screen_flood_rejected_while_true_closeup_bucket_passes() {
+        let false_wall = BucketBox {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 360,
+            area: (320.0 * 360.0 * 0.74) as i32,
+        };
+        assert!(
+            !bucket_shape_valid(&false_wall, 0.74, 640, 360, 2, 1),
+            "Run 1 满屏 74% 泛红围挡必须被拒绝"
+        );
+        let true_closeup = BucketBox {
+            x: 0,
+            y: 0,
+            w: 320,
+            h: 360,
+            area: 320 * 360,
+        };
+        assert!(
+            bucket_shape_valid(&true_closeup, 1.0, 640, 360, 2, 1),
+            "真实贴脸满屏正红桶 (area=1.0, fill=1.0) 必须放行"
+        );
+    }
+
+    /// `sample_box_color` 圆周色相均值在纯红（H 跨 0/360）时不得漂移到 100~300。
+    #[test]
+    fn sample_box_color_uses_circular_hue_mean_for_red() {
+        let (ry, ru, rv) = rgb_to_yuv601(229, 10, 18);
+        let (w, h) = (640usize, 360usize);
+        let mut f = vec![128u8; w * h * 2];
+        f[..w * h].fill(ry);
+        let layout = ChromaLayout::for_format(PlanarFormat::I422, w as i32, h as i32);
+        let mask = vec![1u8; layout.sample_count()];
+        for cy in 100..260 {
+            for cx in 100..220 {
+                let idx = cy * layout.cw as usize + cx;
+                f[layout.u_off + idx] = ru;
+                f[layout.v_off + idx] = rv;
+            }
+        }
+        let b = BucketBox {
+            x: 100,
+            y: 100,
+            w: 120,
+            h: 160,
+            area: 120 * 160,
+        };
+        let (rgb, hsv) = sample_box_color(&f, w, &layout, &mask, &b);
+        assert!(
+            hsv.0 <= 10 || hsv.0 >= 350,
+            "纯红圆周色相均值应落在 0 附近，实得 hsv={hsv:?} rgb={rgb:?}"
+        );
+        assert!(rgb.0 >= 220 && rgb.1 <= 20 && rgb.2 <= 25);
+    }
+
+    /// 扫桶阶段跳过左右边沿小碎片（防 Run 3 5 次刚露头就急刹丢锁），大块居中桶正常锁定。
+    #[test]
+    fn edge_sliver_skips_tiny_border_peek_only() {
+        let make = |x, y, w, h, area_ratio| BucketResult {
+            area_ratio,
+            cx: x + w / 2,
+            cy: y + h / 2,
+            x,
+            y,
+            w,
+            h,
+            fill_ratio: 0.8,
+            mean_rgb: (180, 30, 30),
+            mean_hsv: (0, 212, 180),
+        };
+        assert!(is_edge_sliver(&make(0, 134, 180, 93, 0.064), 640));
+        assert!(is_edge_sliver(&make(580, 100, 60, 80, 0.04), 640));
+        assert!(!is_edge_sliver(&make(300, 80, 220, 180, 0.12), 640));
+        assert!(!is_edge_sliver(&make(0, 0, 620, 360, 0.90), 640));
+    }
+
+    /// `slew_drive` 逐帧平滑限速，单步不超限且最终精确收敛到目标轮速。
+    #[test]
+    fn slew_drive_limits_step_and_converges() {
+        let mut cur = (0, 0);
+        let target = (-48, 48);
+        cur = slew_drive(cur, target, 22);
+        assert_eq!(cur, (-22, 22));
+        cur = slew_drive(cur, target, 22);
+        assert_eq!(cur, (-44, 44));
+        cur = slew_drive(cur, target, 22);
+        assert_eq!(cur, (-48, 48));
     }
 
     /// 31×28cm 塑料桶强硬几何外形与实心度过滤（640×360 全分辨率口径）：
@@ -2170,5 +2533,106 @@ mod tests {
             rig.step(&no_bucket_frame(), t);
         }
         assert_eq!(rig.track.phase(), BucketPhase::Idle);
+    }
+
+    // ── 第13次修改:定点扫桶 + 对正再贴桶 ────────────────────────────────────
+
+    fn scan_cfg() -> config::Config {
+        let mut cfg = config::Config::default();
+        cfg.chassis.scan_spin_ms = 0;
+        cfg.chassis.scan_dwell_ms = 0;
+        cfg
+    }
+
+    fn step_cfg(rig: &mut Rig, frame: &[u8], cfg: config::Config) -> BucketOutcome {
+        rig.track.step_with_config(
+            FrameView {
+                pixels: frame,
+                width: 640,
+                height: 480,
+                planar: PlanarFormat::I420,
+            },
+            &mut rig.motor,
+            &mut rig.arm,
+            Instant::now(),
+            cfg,
+        )
+    }
+
+    /// 找桶不再连续快转,而是"转一拍、停稳至少两帧":起扫先看清眼前,每两帧才起一拍;
+    /// 满两圈没见桶倒一下再扫。
+    #[test]
+    fn find_scans_in_steps_and_reverses_after_two_turns() {
+        let mut rig = Rig::new();
+        let mut cfg = scan_cfg();
+        cfg.chassis.scan_steps_per_turn = 2;
+        rig.track.start();
+        let empty = no_bucket_frame();
+        step_cfg(&mut rig, &empty, cfg);
+        assert_eq!(rig.track.scan.turn_steps(), 0, "第一帧不起转:先看清眼前");
+        step_cfg(&mut rig, &empty, cfg);
+        assert_eq!(rig.track.scan.turn_steps(), 1, "停稳两帧后转了第一拍");
+        for _ in 0..5 {
+            step_cfg(&mut rig, &empty, cfg);
+        }
+        assert_eq!(rig.track.scan.turn_steps(), 3, "每两帧一拍");
+        assert_eq!(rig.track.scan.moves(), 0, "还没满两圈");
+        step_cfg(&mut rig, &empty, cfg);
+        assert_eq!(
+            (rig.track.scan.turn_steps(), rig.track.scan.moves()),
+            (4, 1),
+            "两圈(4 拍)没见桶:倒一下"
+        );
+        assert_eq!(rig.track.phase(), BucketPhase::Find);
+    }
+
+    /// 桶心偏离中线且已到约 0.6m 内:先停住、原地转脉冲对正,静置后再量,对正到中线之前
+    /// 不发趋近指令。桶已经太近(面积 ≥ 0.40)或还很远(面积 < 0.20)时不在桶前原地转。
+    #[test]
+    fn approach_pivots_to_center_before_closing_in() {
+        let mut rig = Rig::new();
+        let now = Instant::now();
+        rig.track.start();
+        // 桶偏左 174px、面积 0.21(约 0.6m)。
+        let off_center = synthetic(640, 480, PlanarFormat::I420, &[(20, 100, 252, 252)]);
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            rig.step(&off_center, now);
+        }
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        // 第一个趋近帧:对正脉冲(原地把桶心转向中线),不前进;脉冲之后进入静置。
+        rig.step(&off_center, now);
+        assert!(!rig.track.align.done);
+        assert!(rig.track.align.until.is_some(), "脉冲之后进入静置");
+        // 静置期间只刹车,不趋近。
+        assert_eq!(rig.step(&off_center, now), BucketOutcome::Busy);
+        std::thread::sleep(Duration::from_millis(BUCKET_ALIGN_SETTLE_MS + 40));
+        // 桶心到了中线(平滑值要几帧跟上):放行,之后不再停。
+        let centered = synthetic(640, 480, PlanarFormat::I420, &[(194, 100, 252, 252)]);
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(BUCKET_ALIGN_SETTLE_MS + 20));
+            rig.step(&centered, Instant::now());
+        }
+        assert!(rig.track.align.done, "对正后不再停");
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+
+        // 已经很近(面积 0.42、桶心偏 120px):不在桶前原地转,交给趋近的比例差速。
+        let mut near = Rig::new();
+        near.track.start();
+        let big_off = synthetic(640, 480, PlanarFormat::I420, &[(20, 60, 360, 360)]);
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            near.step(&big_off, now);
+        }
+        near.step(&big_off, now);
+        assert!(near.track.align.until.is_none() && !near.track.align.done);
+
+        // 还很远(面积 0.03、桶心偏 250px):同样不原地转,边走边修。
+        let mut far = Rig::new();
+        far.track.start();
+        let small_off = synthetic(640, 480, PlanarFormat::I420, &[(20, 200, 100, 100)]);
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            far.step(&small_off, now);
+        }
+        far.step(&small_off, now);
+        assert!(far.track.align.until.is_none() && !far.track.align.done);
     }
 }
