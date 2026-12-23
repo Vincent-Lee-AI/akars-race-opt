@@ -1,23 +1,31 @@
-# akars 混合闭环配置（第11次修改·实测正红桶双层判据 + 投桶多后撤1秒 + 全链路左右转向顺滑化）
+# akars 混合闭环配置（第12次修改·根因修复：抓前不再盲转 / 停稳才下爪 / 原地死锁与蜗行）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第11次修改）：
-# 1. 基于最新两轮 4 次成功投桶实测红桶数据（41 帧）修正判据：H∈[342,360]∪[0,16], S≥120, V≥60 +
-#    连通域纯红均值校验（S≥145, R-G≥65, R-B≥75, G/R≤0.50, B/R≤0.42；近距 area≥0.58 收紧 R-G≥170）+
-#    满屏泛红围挡强硬拦截 + min_area_fullres 提至 3500 + deposit_confirm_frames=2 防单帧误投；
-# 2. 投桶后多后撤 1 秒再弯折手抓：deposit_backoff_ms 600→1600ms，确保车身充分退离桶壁再收臂；
-# 3. 左右方向全链路顺滑化：追球按偏移比例柔和转向 + 转向斜坡限速、丢球/找桶起转软启动斜坡、
-#    追桶 cx EMA + 轮速斜坡 + 跳过左右边沿碎片防急刹丢锁。
+# 本次修改要点（第12次修改，依据 12-19 带日志实测：6 分钟 13 次下爪、死锁 62 秒）：
+# 1. 抓前盲转关闭（grab_turn_count = 0）：视觉对准后车再左转 θ，爪子偏离球心约 L·sinθ（约 3cm）。
+#    爪子若相对相机有装配偏心，改用 grab_aim_offset_px 做视觉闭环（把球对到爪子那一列）。
+# 2. 停稳才下爪（grab_fire_max_speed + grab_fire_max_swing_px）：滑行中、车头还在摆时触发都会抓偏；
+#    太近判据同时看当帧原始面积；grab_area_max 0.58→0.52（实测 ≥0.52 触发 4 次全空抓，0.42~0.46 触发 7 次抓住 5 次）。
+# 3. 原地死锁根因：低于静摩擦门限的小指令不动车，而两个破冰积分器都被转向相位循环清零。
+#    现在原地转幅值一步到位（不走斜坡）、卡死加成跨脉冲保持、大方位角先原地对准再走（pivot_offset_px），
+#    近距原地转脉冲恰好 1 帧（turn_pulse_min_inplace_ms），另加近距无进展看门狗兜底（stuck_*）。
+# 4. 近距蜗行根因（标定仿真里发现）：抓球线前 3cm 内每加一档破冰就被 u_cap=8 封顶 3 帧，车走走停停
+#    0.35cm/s。现在记住"刚能让车爬起来"的指令并持续给，爬进抓球区（0.025~0.04 m/s）再硬停。
+# 5. 黑匣子日志 sync 限频（每秒最多 1 次）：此前每变一次状态 sync 一次，控制帧 55ms→190ms。
 
 [chassis]
 reference_frame_width = 640.0
 center_margin = 60
 margin_proximity_gain = 1.2
 lane_break_px = 24
-turn_pulse_speed = 25
+# 原地转幅值：26 ≈ 29.4% PWM，是 12-19 实测"确定能转起来"的最低档（26.2% 不动）；25 ≈ 28.8% 落在不确定带里。
+turn_pulse_speed = 26
 turn_pulse_speed_diff = 12
 turn_pulse_gain_ms = 250.0
 turn_pulse_min_ms = 65
+# 原地转(近距/大方位角对准)脉冲的时长下限。控制帧约 55ms:65ms 的脉冲实际占 2 帧,标定仿真里
+# 一发转约 70px(车道阈值才 24px),球在画面里左右摆、直道帧被占掉一半;45ms 让每发恰好 1 帧。
+turn_pulse_min_inplace_ms = 45
 turn_pulse_max_ms = 280
 correct_settle_ms = 85
 brake_travel_margin = 2.0
@@ -38,16 +46,34 @@ chase_dist_scale = 0.072
 idle_speed = 24
 backward_speed = 40
 turn_reverse = false
+# ── 第12次修改：原地转与死锁兜底 ──
+# 偏差 ≥ 此像素数（640 宽基准）时先原地转对准再走直线：行驶中的差速修正最大只有 12 cmd，追不上大方位角。
+pivot_offset_px = 140
+# 原地转脉冲发了、偏差没变，就逐脉冲 +2，最多加这么多（cmd）。门限随电池/地面漂移，靠它自适应。
+pivot_stall_boost_max = 12
+# 近距无进展看门狗：z < 0.30m 且 5 秒内距离和偏差都没实质改善 → 后退 300ms 再重新逼近（0 = 关闭）。
+stuck_watch_z = 0.30
+stuck_timeout_ms = 5000
+stuck_backoff_ms = 300
 
 [grab]
 grab_area = 0.42
-grab_area_max = 0.58
-grab_turn_count = 2
+# 太近线：ema 或当帧原始面积 ≥ 它就先后退再抓。实测 ≥0.52 触发全部空抓。
+grab_area_max = 0.52
+# 抓前盲转次数。0 = 不转（视觉对准之后车一动，爪子就偏离球心 L·sinθ）。
+grab_turn_count = 0
 grab_turn_speed = 26
 grab_turn_direction = "left"
 area_filter_alpha = 0.50
 grab_hysteresis_frac = 0.1
 grab_confirm_ms = 50
+# 车速高于它（m/s）不计驻留：等车停稳再下爪，避免滑行把车带进"太近"一侧。
+grab_fire_max_speed = 0.04
+# 对准列偏移（像素，640 宽基准，正值 = 让球停在画面中心右侧）。爪子轴线相对相机轴线有装配偏心时才改；
+# 11cm 处约 45px/cm。
+grab_aim_offset_px = 0
+# 下爪瞬间允许的最大横向摆动(像素/帧):原地转的余转还带着球扫过画面时不下爪,等车头停住。
+grab_fire_max_swing_px = 18
 lost_grace_frames = 8
 grab_backoff_ms = 100
 grab_turn_ms = 180
