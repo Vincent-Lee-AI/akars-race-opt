@@ -1,80 +1,82 @@
-# akars 混合闭环配置（第9次修改·纯正红桶双层过滤 + 消除近距静摩擦死锁 + 实测稳抓甜点窗口）
+# akars 混合闭环配置（第11次修改·实测正红桶双层判据 + 投桶多后撤1秒 + 全链路左右转向顺滑化）
 # 板端路径：/root/akars.toml
 #
-# 本次修改要点（第9次修改）：
-# 1. 纯正红塑料桶（31x28cm）双层判据：严控正红 HSV（H∈[350,360]∪[0,12], S≥120, V≥65）+ RGB（R-G≥50,
-#    R-B≥50, B-G≤28 彻底剔除紫红围挡与木/灰地板）+ 远近统一实心度（≥0.48）与长宽比过滤；
-# 2. 消除近距犹豫卡死：移除 chase.rs u_cap=15.0 静摩擦死锁，改用跨视觉延迟脉冲破冰（19% 高静摩擦不卡顿）；
-# 3. 抓球窗口对准实测 3/3 稳抓甜点：grab_area=0.42、grab_area_max=0.58（原 0.375 实测 3/3 空合，
-#    0.47~0.49 实测 3/3 满抓且抬臂 0 掉球），并修复 Backoff 贴边误 Abort。
+# 本次修改要点（第11次修改）：
+# 1. 基于最新两轮 4 次成功投桶实测红桶数据（41 帧）修正判据：H∈[342,360]∪[0,16], S≥120, V≥60 +
+#    连通域纯红均值校验（S≥145, R-G≥65, R-B≥75, G/R≤0.50, B/R≤0.42；近距 area≥0.58 收紧 R-G≥170）+
+#    满屏泛红围挡强硬拦截 + min_area_fullres 提至 3500 + deposit_confirm_frames=2 防单帧误投；
+# 2. 投桶后多后撤 1 秒再弯折手抓：deposit_backoff_ms 600→1600ms，确保车身充分退离桶壁再收臂；
+# 3. 左右方向全链路顺滑化：追球按偏移比例柔和转向 + 转向斜坡限速、丢球/找桶起转软启动斜坡、
+#    追桶 cx EMA + 轮速斜坡 + 跳过左右边沿碎片防急刹丢锁。
 
 [chassis]
 reference_frame_width = 640.0
 center_margin = 60
 margin_proximity_gain = 1.2
-lane_break_px = 18
-turn_pulse_speed = 30
-turn_pulse_speed_diff = 14
-turn_pulse_gain_ms = 320.0
-turn_pulse_min_ms = 50
-turn_pulse_max_ms = 360
-correct_settle_ms = 60
+lane_break_px = 24
+turn_pulse_speed = 25
+turn_pulse_speed_diff = 12
+turn_pulse_gain_ms = 250.0
+turn_pulse_min_ms = 65
+turn_pulse_max_ms = 280
+correct_settle_ms = 85
 brake_travel_margin = 2.0
 proximity_damp_min = 0.35
 turn_inplace_area = 0.20
 chase_far_area = 0.06
 chase_mid_area = 0.18
-chase_speed_far = 72
-chase_speed_mid = 36
+chase_speed_far = 80
+chase_speed_mid = 40
 chase_speed_near = 24
-# ── 纵向闭环控制参数（第5次修改：砍掉近距犹豫，保持高于静摩擦的利落制动）──
-chase_v_max = 0.62
+# ── 纵向闭环控制参数（前后加速 + 精准刹车不顶球）──
+chase_v_max = 0.78
 chase_brake_decel = 0.28
-chase_brake_lag_s = 0.24
-chase_kff_v = 95.0
-chase_kp_v = 75.0
+chase_brake_lag_s = 0.27
+chase_kff_v = 100.0
+chase_kp_v = 80.0
 chase_dist_scale = 0.072
-idle_speed = 34
-backward_speed = 34
+idle_speed = 24
+backward_speed = 40
 turn_reverse = false
 
 [grab]
 grab_area = 0.42
 grab_area_max = 0.58
 grab_turn_count = 2
-grab_turn_speed = 30
+grab_turn_speed = 26
 grab_turn_direction = "left"
 area_filter_alpha = 0.50
 grab_hysteresis_frac = 0.1
 grab_confirm_ms = 50
 lost_grace_frames = 8
-grab_backoff_ms = 150
-grab_turn_ms = 240
-grab_turn_gap_ms = 70
+grab_backoff_ms = 100
+grab_turn_ms = 180
+grab_turn_gap_ms = 55
 grab_close_ms = 150
 grab_release_ms = 80
-grab_home_ms = 850
+grab_home_ms = 750
 
 [bucket]
 bucket_color = "red"
 chase_bucket = true
 search_direction = "left"
 backoff_before_home = true
-min_area_fullres = 450
+min_area_fullres = 3500
 confirm_frames = 2
 lost_frames = 10
-search_speed = 48
-approach_speed = 54
-brake_speed = 30
-area_brake = 0.42
+search_speed = 32
+approach_speed = 74
+brake_speed = 42
+area_brake = 0.46
 area_deposit = 0.65
-k_turn = 22.0
-max_bias = 10
+k_turn = 18.0
+max_bias = 12
 center_dead_zone = 15
-brake_ms = 150
+brake_ms = 120
+deposit_confirm_frames = 2
 deposit_ms = 300
-deposit_backoff_ms = 600
-home_ms = 550
+deposit_backoff_ms = 1600
+home_ms = 450
 
 [arm]
 id2_angle_open = 140.0
@@ -91,12 +93,12 @@ servo1_lift = 95.0
 grab_verify = true
 grab_close_tolerance_deg = 15.0
 grab_move_time_ms = 1000
-grab_settle_pre_close_ms = 1050
-grab_settle_close_ms = 1100
-grab_settle_lift_ms = 950
+grab_settle_pre_close_ms = 1000
+grab_settle_close_ms = 950
+grab_settle_lift_ms = 900
 
 [motor]
-speed_scale = 60
+speed_scale = 76
 min_speed = 18
 ppr = 4680
 pwm_freq = 20000
