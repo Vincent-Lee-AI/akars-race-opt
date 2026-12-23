@@ -30,7 +30,8 @@ use crate::robot::{
     GRAB_FIRE_MAX_SPEED, GRAB_FIRE_MAX_SWING_PX, GRAB_HOME_MS, GRAB_HYSTERESIS_FRAC,
     GRAB_RELEASE_MS, GRAB_SETTLE_MS, GRAB_STOP_AREA, GRAB_TURN_COUNT,
     GRAB_TURN_GAP_MS, GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES,
-    MARGIN_PROXIMITY_GAIN, PIVOT_OFFSET_PX, PIVOT_STALL_BOOST_MAX, PROXIMITY_DAMP_MIN,
+    MARGIN_PROXIMITY_GAIN, NEAR_PULSE_MAX_MS, NEAR_PULSE_MIN_MS, PIVOT_OFFSET_PX,
+    PIVOT_STALL_BOOST_MAX, PROXIMITY_DAMP_MIN,
     REFERENCE_FRAME_WIDTH, SCAN_DWELL_MS, SCAN_SPIN_MS, SCAN_SPEED, SCAN_STEPS_PER_TURN,
     STUCK_BACKOFF_MS, STUCK_TIMEOUT_MS, STUCK_WATCH_Z_M, TURN_INPLACE_AREA,
     TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
@@ -67,6 +68,11 @@ pub struct ChassisConfig {
     /// 取到一帧以内(<55ms)则每个脉冲恰好 1 帧,转角减半,直道/爬行帧也多出一帧。
     /// 行驶中的差速修正仍用 `turn_pulse_min_ms`。
     pub turn_pulse_min_inplace_ms: u64,
+    /// 第14次修改:近距原地转脉冲(按墙钟定时)的时长下限/上限。时长与偏差成正比,夹在这两个值之间;
+    /// 超过上限的(大方位角对准)仍走逐帧相位。原先这类脉冲的通电时间是一个整帧周期(55~180ms),
+    /// 一发让球心走 60~350px,修 25~55px 的偏差必然过冲。短脉冲转不动(偏差不变化)时把下限调回 45~55。
+    pub near_pulse_min_ms: u64,
+    pub near_pulse_max_ms: u64,
     /// 脉冲后的静置时长(相位裕度,等转动惯性停稳)。
     pub correct_settle_ms: u64,
     /// 预测刹车的收油余量(以“一帧行程”为单位)。
@@ -151,6 +157,8 @@ impl Default for ChassisConfig {
             turn_pulse_min_ms: TURN_PULSE_MIN_MS,
             turn_pulse_max_ms: TURN_PULSE_MAX_MS,
             turn_pulse_min_inplace_ms: TURN_PULSE_MIN_MS,
+            near_pulse_min_ms: NEAR_PULSE_MIN_MS,
+            near_pulse_max_ms: NEAR_PULSE_MAX_MS,
             correct_settle_ms: CORRECT_SETTLE_MS,
             brake_travel_margin: BRAKE_TRAVEL_MARGIN,
             proximity_damp_min: PROXIMITY_DAMP_MIN,
@@ -600,6 +608,9 @@ mod tests {
         // 近距原地转脉冲恰好 1 帧;车头还在摆时不下爪。
         assert_eq!(cfg.chassis.turn_pulse_min_inplace_ms, 45);
         assert_eq!(cfg.grab.grab_fire_max_swing_px, 18);
+        // 第 14 次修改:近距原地转脉冲按墙钟定时、与偏差成正比;停稳后偏差还大先小转对准再下爪。
+        assert_eq!(cfg.chassis.near_pulse_min_ms, 25);
+        assert_eq!(cfg.chassis.near_pulse_max_ms, 70);
         // 第 13 次修改:按预测滑停点停车、停稳再决策;定点扫描 + 找桶方向记忆。
         assert!((cfg.grab.grab_stop_area - 0.44).abs() < 1e-6);
         assert_eq!(cfg.grab.grab_settle_ms, 300);

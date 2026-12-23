@@ -471,6 +471,29 @@ pub(crate) struct RobotState {
     // 预测滑行距离的缩放(1 = 按制动模型):停短了就减半、停进"太近"就加半。实际滑行随帧率/电量/
     // 地面变(调试模式 5~8fps 一帧就 0.15~0.2s,比赛模式帧率高一倍),是底盘属性,整场保留。
     lead_scale: f32,
+    // 第14次修改:最近 SPEED_RECENT_TTL_MS 内两帧斜率法测到的最大接近速度(m/s)及其时刻。
+    speed_recent: f32,
+    speed_recent_at: Option<Instant>,
+    // 观测器位置的历史(上一帧、上上帧的 时刻+距离),取斜率用。
+    z_prev: Option<(Instant, f32)>,
+    z_prev2: Option<(Instant, f32)>,
+    // 后退观测窗:本帧与上一帧的原始面积比、连续稳定帧数。
+    backoff_raw: Option<f32>,
+    backoff_raw_prev: Option<f32>,
+    backoff_stable: u8,
+    // 下一发后退脉冲的时长(ms):第一发取 `grab_backoff_ms`,没退够逐发加长。
+    backoff_ms: u64,
+    // 后退复判时球心是否偏离对准列:偏离就不在这里抓(爪子落点偏),回追球重新对准。
+    backoff_offcentre: bool,
+    // 第14次修改:停稳后的精对准(`fine_aim_step`)。已发的原地转脉冲数、转速加成、起算时刻、
+    // 上一发起点的偏差与通电时长、实测增益,以及进线后最近两帧的偏差("车头已停住"要连续两帧几乎不变)。
+    aim_pulses: u8,
+    aim_boost: i32,
+    aim_since: Option<Instant>,
+    aim_ref: Option<i32>,
+    aim_ms: u64,
+    aim_gain: f32,
+    aim_prev: [Option<i32>; 2],
 }
 
 impl Default for RobotState {
@@ -503,6 +526,22 @@ impl Default for RobotState {
             hold_since: None,
             v_stop: None,
             lead_scale: 1.0,
+            speed_recent: 0.0,
+            speed_recent_at: None,
+            z_prev: None,
+            z_prev2: None,
+            backoff_raw: None,
+            backoff_raw_prev: None,
+            backoff_stable: 0,
+            backoff_ms: 0,
+            backoff_offcentre: false,
+            aim_pulses: 0,
+            aim_boost: 0,
+            aim_since: None,
+            aim_ref: None,
+            aim_ms: 0,
+            aim_gain: 0.0,
+            aim_prev: [None, None],
         }
     }
 }
@@ -538,9 +577,26 @@ impl RobotState {
         self.v_stop = None;
         self.track_area = 0.0;
         self.switch_frames = 0;
+        self.speed_recent = 0.0;
+        self.speed_recent_at = None;
+        self.z_prev = None;
+        self.z_prev2 = None;
+        self.backoff_stable = 0;
+        self.aim_reset();
         self.smooth_turn = 0.0;
         self.steer_phase = SteerPhase::Straight;
         self.watch = ProgressWatch::default();
+    }
+
+    /// 清掉停稳后精对准的进度(发数/加成/计时):一次进线只算一回,门控放开或重新追球就重来。
+    fn aim_reset(&mut self) {
+        self.aim_pulses = 0;
+        self.aim_boost = 0;
+        self.aim_since = None;
+        self.aim_ref = None;
+        self.aim_ms = 0;
+        self.aim_gain = 0.0;
+        self.aim_prev = [None; 2];
     }
 }
 
@@ -591,6 +647,13 @@ pub(crate) const TURN_PULSE_SPEED_DIFF: i32 = 10;
 pub(crate) const TURN_PULSE_GAIN_MS: f32 = 250.0;
 pub(crate) const TURN_PULSE_MIN_MS: u64 = 55;
 pub(crate) const TURN_PULSE_MAX_MS: u64 = 250;
+// ── 第14次修改:近距原地转脉冲按墙钟定时 ──
+// 上面那套修正脉冲由逐帧相位推进:指令被 ESP32 保持到下一帧才换,名义 45ms 实际通电一整个帧周期
+// (调试模式 55~180ms),一发让球心在画面里走 60~350px,而它要修的偏差常常只有 25~55px —— 必然过冲。
+// 现在近距(球已大到 turn_inplace_area、或已进线)的原地转脉冲用 `drive_for` 按墙钟跑完,时长与偏差
+// 成正比,夹在这两个值之间;更长的脉冲(大方位角对准)仍走原来的逐帧相位(那样可以按帧提前刹车)。
+pub(crate) const NEAR_PULSE_MIN_MS: u64 = 25;
+pub(crate) const NEAR_PULSE_MAX_MS: u64 = 70;
 // 脉冲后的静置:这段时间只走直线、不评估不修正,等转动惯性停稳再采下一帧。
 //
 // 这不是"低帧率时代遗留的 sleep",**而是相位裕度**:20fps + 约一帧延迟下,如果边转边测,
@@ -628,8 +691,9 @@ pub(crate) const CHASE_SPEED_MID: i32 = 32;
 pub(crate) const CHASE_SPEED_NEAR: i32 = 26;
 
 // ── 抓取状态机各段时长(按帧推进,不再阻塞主循环) ────────────────────────
-// 太近时后退的时长。
-pub(crate) const GRAB_BACKOFF_MS: u64 = 200;
+// 抓取起手"太近→再退"的第一发脉冲时长(ms)。第14次修改起它只是第一小步:停稳后读数说没退够,
+// 下一发按 `BACKOFF_ESCALATE` 加长(12-19 晚实测旧的一发 100ms 就退 2.9cm,几乎必然退出可抓带)。
+pub(crate) const GRAB_BACKOFF_MS: u64 = 50;
 // 抓取前每次盲转微调的时长。
 pub(crate) const GRAB_TURN_MS: u64 = 250;
 // 两次盲转微调之间的停稳间隔,以及爪子各动作后的等待。
@@ -729,6 +793,47 @@ const GATE_LEAD_MAX_SPEED: f32 = 0.08;
 // (调试模式 5~8fps 一帧就 0.15~0.2s,比赛模式帧率高一倍),靠这一档在两次停车内自己找平。
 const LEAD_SCALE_MIN: f32 = 0.25;
 const LEAD_SCALE_MAX: f32 = 2.0;
+
+// ── 第14次修改(12-19 晚 3×6 分钟逐帧日志):停车先于日志、按真实速度预测滑停、后退改成小步闭环 ──
+// 近距爬行是"粘-滑":打滑瞬间实测 5~7cm/s,α-β 观测器只报 2~3cm/s,按它预测的滑行短了一半以上
+// (太近 51 次/3 轮)。预测滑停点改取"观测器速度"与"最近 SPEED_RECENT_TTL_MS 内两帧斜率的最大值"的
+// 大者。斜率封顶在 GATE_LEAD_MAX_SPEED,提前量最多 3.3cm,只会让门控在停车线前 3cm 内进线。
+const SPEED_RECENT_TTL_MS: u64 = 300;
+// 后退脉冲后的静止观测:刹车滞后约 0.27s,固定窗到期时车往往还在倒滑(实测面积 0.505→0.422→0.380
+// 仍在掉),此刻复判要么带着滚动下爪(后退后直接抓 11 次只中 1 次),要么误判退过头。改成读数连续
+// `BACKOFF_STABLE_FRAMES` 帧稳定才算停稳,最短 BACKOFF_SETTLE_MS、最长 BACKOFF_SETTLE_MAX_MS。
+const BACKOFF_SETTLE_MAX_MS: u64 = 900;
+const BACKOFF_STABLE_AREA: f32 = 0.015;
+const BACKOFF_STABLE_FRAMES: u8 = 2;
+// 还没退够时下一发后退脉冲的加长倍数与上限(ms):第一发只有配置的 `grab_backoff_ms`,停稳后读数说话,
+// 没退够再逐发加长 —— 退多少由读数闭环决定,不靠一次盲退(100ms 一发实测退 2~4cm,几乎必然出带)。
+const BACKOFF_ESCALATE: f32 = 1.6;
+const BACKOFF_MAX_MS: u64 = 200;
+// ── 抓球前的对齐要准(12-19 晚 36 次直接下爪逐帧回放)──
+// "对不准"的来源不是居中门限本身,而是近距原地转脉冲的通电时间:它由逐帧相位推进,指令被 ESP32
+// 保持到下一帧才换 —— 名义 45ms,实际通电一整个帧周期(调试模式 55~180ms,日志落盘那帧最长)。
+// 一发让球心在画面里走 60~350px(约 10°~30°),而它要修的偏差往往只有 25~55px:必然过冲到另一侧
+// 40~70px;进线之后只要还在居中门限(贴到球跟前约 ±92px)外就照旧连发、不等余转停,球一扫进门限、
+// 停稳 300ms 就下爪。最终偏差 ≥36px 的 9 次空抓 7 次,<36px 的 27 次只空抓 5 次。
+// 两处改动:
+//  (1) 近距原地转脉冲按墙钟定时(`servo_step_with_lon`):时长与偏差成正比,夹在 near_pulse_min/max_ms;
+//  (2) 停稳后偏差还大就先不下爪,单发小转、等停稳再量(`fine_aim_step`)。
+const AIM_TIGHT_PX: i32 = 40;
+// 最多发几发、从第一次"可以下爪"起最多花多久;用完还偏就照旧下爪(总比不抓强)。
+const AIM_MAX_PULSES: u8 = 3;
+const AIM_TIMEOUT_MS: u64 = 2500;
+// "车头已停住":最近两帧偏差与这一帧相差都不超过它。脉冲之后的余转还在带球走时量的不算。
+const AIM_STABLE_PX: i32 = 6;
+// 上一发没让偏差变化超过 AIM_STALL_PX → 静摩擦没破,转速加一档;转起来了就撤两档。总加成封顶在
+// 原地转的卡死上限(`pivot_stall_boost_max`)。
+const AIM_STALL_PX: i32 = 8;
+const AIM_STALL_STEP: i32 = 4;
+// 通电时长按"球心每 ms 走多少像素"反推:初值取实测(一帧 55~60ms 约 95px),之后按上一发实测增益的
+// 均值修正;指令到轮子有约 AIM_LATENCY_MS 的延迟,算时长时先扣掉。只转剩余偏差的 90%。
+const AIM_GAIN_PX_PER_MS: f32 = 2.0;
+const AIM_LATENCY_MS: f32 = 10.0;
+const AIM_MIN_MS: u64 = 20;
+const AIM_MAX_MS: u64 = 60;
 // 近距目标连续性:上一帧面积比 ≥ 此值(约 0.2m 内)、这一帧骤降到它的 1/4 以下,只可能是
 // 近球漏检时 `best_ball` 切到了远处的小球(12-19 上午逐帧日志:0.40→0.03,观测器以为球退到
 // 0.4m 外,车以满档冲顶近球)。这种帧按近球漏检处理:宽限期内硬停等它重现。
@@ -1163,6 +1268,36 @@ fn ball_bottom_clipped(best: &Detection, image_h: i32) -> bool {
 
 /// 近距目标连续性:上一帧面积比 ≥ 约 0.2m 内、这一帧骤降到它的 1/4 以下 —— 等效距离一帧之内
 /// 翻倍,只可能是近球漏检、`best_ball` 切到了远处的小球(见 `TRACK_SWITCH_*`)。
+/// 记录"真实"接近速度:两帧斜率法的最大值,保留 `SPEED_RECENT_TTL_MS`(第14次修改)。
+///
+/// 近距爬行是粘-滑:车停几帧、然后一下滑到 5~7cm/s。α-β 观测器的速度读数被滤波拉平,进线那一刻
+/// 只报 2~3cm/s(12-19 晚逐帧日志:太近的 51 次里观测器速度中位数 0.03,两帧斜率 0.05~0.08),
+/// 按它预测的滑行短了一半。斜率只取正向(逼近),后向(车在后退/读数回升)不拖低预测。
+pub(crate) fn track_real_speed(
+    robot: &mut RobotState,
+    obs: &crate::chase::ChaseObservation,
+    now: Instant,
+) {
+    if let Some(t) = robot.speed_recent_at {
+        if now.duration_since(t) > Duration::from_millis(SPEED_RECENT_TTL_MS) {
+            robot.speed_recent = 0.0;
+            robot.speed_recent_at = None;
+        }
+    }
+    if let Some((t2, z2)) = robot.z_prev2 {
+        let span = now.duration_since(t2).as_secs_f32();
+        if (0.08..=0.30).contains(&span) {
+            let slope = ((z2 - obs.z_hat) / span).clamp(0.0, GATE_LEAD_MAX_SPEED);
+            if slope > robot.speed_recent {
+                robot.speed_recent = slope;
+                robot.speed_recent_at = Some(now);
+            }
+        }
+    }
+    robot.z_prev2 = robot.z_prev;
+    robot.z_prev = Some((now, obs.z_hat));
+}
+
 fn is_target_switch(prev_area: f32, new_area: f32) -> bool {
     prev_area >= TRACK_SWITCH_MIN_AREA && new_area < prev_area * TRACK_SWITCH_DROP_FRAC
 }
@@ -1199,6 +1334,12 @@ fn handle_detections(
             robot.ball_clipped = ball_bottom_clipped(b, image_h);
             let raw = ball_area_ratio(b, image_w, image_h);
             robot.gate.observe(raw, &cfg);
+            // 第14次修改:逐帧留原始读数(后退后"停稳"判定用)和球心是否还在对准列上。
+            robot.backoff_raw_prev = robot.backoff_raw;
+            robot.backoff_raw = Some(raw);
+            let off = b.bbox.x as i32 - aim_center(image_w, &cfg);
+            robot.backoff_offcentre =
+                off.abs() > proximity_center_margin_in(image_w, robot.gate.ema, &cfg.chassis);
             if servo_log() {
                 eprintln!(
                     "[grab] observe phase={:?} raw={:.3} ema={:.3} clipped={}",
@@ -1207,6 +1348,8 @@ fn handle_detections(
             }
         } else {
             robot.ball_clipped = false;
+            robot.backoff_raw_prev = robot.backoff_raw;
+            robot.backoff_raw = None;
         }
         advance_grab(robot, motor, arm, bucket_enabled());
         return None;
@@ -1343,6 +1486,7 @@ fn handle_detections(
 
     // α-β 纵向观测器产出平滑物理距离 z_hat、接近速度 closing_speed 与滤波面积 area_ema。
     let obs = robot.chase.observe(area_ratio, dt, &cfg);
+    track_real_speed(robot, &obs, now);
     // "够近且居中"的驻留判定:居中 = 球在对准列 ± 近距死区内;车停稳才计驻留。
     let first_hold = !robot.prev_engaged || !robot.prev_hard_stop;
     let hold = grab_hold(robot, &obs, ball_cx, image_w, now, &cfg);
@@ -1362,25 +1506,62 @@ fn handle_detections(
     );
 
     // 确认驻留:时间窗到点才交接抓取状态机。驻留期间双保险硬停车（STOP+BRAKE）。
+    // 第14次修改:停车必须在写黑匣子之前 —— 落盘 sync 实测卡 100~160ms(进线那一帧约六成会遇到),
+    // 这期间 ESP32 保持上一帧的爬行指令,车按 5~7cm/s 多走 0.5~0.8cm,正好滑出可抓带。
     if robot.gate.engaged && hold.centered {
+        motor.hard_stop();
         if first_hold {
             blackbox_log(&format!(
                 "[gate] dwell raw={area_ratio:.3} z={:.3}m v={:.2} cx={ball_cx} settled={} -> hard_stop",
                 obs.z_hat, obs.closing_speed, hold.settled
             ));
         }
-        motor.hard_stop();
         if hold.short {
             blackbox_log(&format!(
                 "[gate] stopped short ema={:.3} raw={area_ratio:.3} -> creep",
                 obs.area_ema
             ));
         }
+        // 进线后最近两帧的偏差:精对准判断"车头已停住"用。
+        robot.aim_prev = [Some(hold.offset), robot.aim_prev[0]];
         if hold.fired {
-            // 太近判据同时看当帧原始面积:ema 有滞后,冲得快时 ema 还在带内、raw 已经贴脸。
-            start_grab(robot, obs.area_ema.max(area_ratio));
+            let area = obs.area_ema.max(area_ratio);
+            // 第14次修改:停稳了但球心离对准列还远,先单发小转对准再下爪(见 `fine_aim_step`)。
+            match fine_aim_step(robot, hold.offset, image_w, area, now, &cfg) {
+                FineAim::Fire => {
+                    if robot.aim_pulses > 0 {
+                        blackbox_log(&format!(
+                            "[aim] off={} area={area:.3} pulses={} -> grab",
+                            hold.offset, robot.aim_pulses
+                        ));
+                    }
+                    // 太近判据同时看当帧原始面积:ema 有滞后,冲得快时 ema 还在带内、raw 已经贴脸。
+                    start_grab(robot, area);
+                }
+                FineAim::Wait => {
+                    // 车头还在动:驻留重新计时,停稳了再量。
+                    robot.hold_since = None;
+                }
+                FineAim::Pulse { turn, ms } => {
+                    blackbox_log(&format!(
+                        "[aim] off={} area={area:.3} -> pivot {ms}ms @ {} (gain={:.2} boost={} #{})",
+                        hold.offset,
+                        turn.abs(),
+                        robot.aim_gain,
+                        robot.aim_boost,
+                        robot.aim_pulses
+                    ));
+                    drive_for(motor, turn, -turn, ms);
+                    motor.hard_stop();
+                    robot.hold_since = None;
+                }
+            }
         }
         return Some(hold.offset);
+    }
+    // 门控没在进线状态(还没到线、或停短后放开):这次进线的精对准进度作废。
+    if !robot.gate.engaged {
+        robot.aim_reset();
     }
 
     // 近距无进展兜底:指令一直在发、车却没在逼近 → 后退重追,而不是原地耗到比赛结束。
@@ -1467,6 +1648,8 @@ fn servo_step_with_lon(
     motor: &mut Motor,
 ) -> (i32, i32, bool) {
     let cfg = config::get();
+    // 进函数前记下上一帧的相位:判断"这一帧是不是刚起了一发修正脉冲"。
+    let was_phase = robot.prev_steer_phase;
     let (l, r, hard_stop) = steer_decision(
         robot,
         offset,
@@ -1478,6 +1661,12 @@ fn servo_step_with_lon(
         Instant::now(),
         &cfg,
     );
+    // 第14次修改:刚起的那一发近距原地转脉冲要按墙钟跑完(见 `near_pulse_ms`)。
+    let pulse = if hard_stop {
+        None
+    } else {
+        near_pulse_ms(robot, was_phase, l, r, offset, image_w, area_ratio, &cfg.chassis)
+    };
     if hard_stop {
         // 需要停住的三种情况:已够近、纵向要求硬停、大方位角正在原地对准。
         if engaged || lon.hard_stop || aim_first(offset, image_w, &cfg.chassis) {
@@ -1485,10 +1674,59 @@ fn servo_step_with_lon(
         } else {
             motor.standby();
         }
+    } else if let Some(ms) = pulse {
+        // 逐帧相位推进的话,这条指令会被 ESP32 保持到下一帧才换 —— 名义 45ms 实际通电一整帧
+        // (55~180ms),一发过冲(见 `NEAR_PULSE_*`)。
+        drive_for(motor, l, r, ms);
+        // 脉冲跑完直接进静置相位:下一帧不再续发这一发。静置帧照旧给前进分量(已进线则刹住)。
+        robot.steer_phase = SteerPhase::Settling {
+            until: Instant::now() + Duration::from_millis(cfg.chassis.correct_settle_ms),
+        };
+        let forward = if engaged || lon.hard_stop {
+            0
+        } else {
+            lon.forward_cmd
+        };
+        if forward > 0 {
+            motor.drive(forward, forward);
+        } else {
+            motor.hard_stop();
+        }
     } else {
         motor.drive(l, r);
     }
     (l, r, hard_stop)
+}
+
+/// 这一帧刚起的近距原地转脉冲该通电多久(ms):`Some(ms)` 表示要按墙钟执行,`None` 表示不走这条路
+/// (不是脉冲起点、不是等幅反向的原地转、或时长超过 `near_pulse_max_ms` 的大方位角对准 —— 那种
+/// 仍由逐帧相位推进,可以按帧提前刹车)。
+///
+/// `was_phase` 是进 `steer_decision` 之前的上一帧相位编号(1 = 修正脉冲中)。时长与偏差成正比
+/// (与 `pulse_ms_in` 同一个公式),但下限换成 `near_pulse_min_ms`:原先的 45ms 下限是为了"恰好占一帧"。
+#[allow(clippy::too_many_arguments)]
+fn near_pulse_ms(
+    robot: &RobotState,
+    was_phase: u8,
+    l: i32,
+    r: i32,
+    offset: i32,
+    image_w: i32,
+    area_ratio: f32,
+    chassis: &config::ChassisConfig,
+) -> Option<u64> {
+    if !matches!(robot.steer_phase, SteerPhase::Correcting { .. }) || was_phase == 1 || l == 0 || l != -r {
+        return None;
+    }
+    let max_ms = chassis.near_pulse_max_ms.max(1);
+    let half_width = (image_w / 2).max(1) as f32;
+    let norm = (offset.abs() as f32 / half_width).min(1.0);
+    let damp = (1.0 - area_ratio.max(0.0)).clamp(chassis.proximity_damp_min, 1.0);
+    let want = (chassis.turn_pulse_gain_ms * norm * damp).round().max(1.0) as u64;
+    if want > max_ms {
+        return None;
+    }
+    Some(want.max(chassis.near_pulse_min_ms.min(max_ms)))
 }
 
 /// 转向 + 纵向的合成决策(不碰硬件):返回 `(左轮, 右轮, 是否应停住)`。
@@ -1683,7 +1921,10 @@ pub(crate) fn grab_hold(
     // "太近"区。速度先滤一帧,且只在爬行/低速段(≤ GATE_LEAD_MAX_SPEED)用它:减速段里 α-β 的速度
     // 读数比真实车速高近一倍(滞后),会把预测点甩到线前十几厘米处提前停车;快速逼近的收油
     // 仍由纵向闭环的滑停预测负责。车停住后速度归零,预测点就落回实测面积。
-    let v_pos = obs.closing_speed.clamp(0.0, GATE_LEAD_MAX_SPEED);
+    let v_pos = obs
+        .closing_speed
+        .max(robot.speed_recent)
+        .clamp(0.0, GATE_LEAD_MAX_SPEED);
     let v_lead = match robot.v_stop {
         Some(prev) => {
             let next = prev + 0.5 * (v_pos - prev);
@@ -1736,6 +1977,91 @@ pub(crate) fn grab_hold(
         fired,
         short,
     }
+}
+
+/// 停稳后精对准这一帧该做什么(见 `fine_aim_step`)。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FineAim {
+    /// 下爪:球已在爪子那一列附近,或者不在可抓带(交给 `start_grab` 判抓/退),或者次数/时间用完。
+    Fire,
+    /// 车头还在动:继续刹着,等它真停住再量(驻留计时也重新起算)。
+    Wait,
+    /// 朝球心方向单发一个原地转脉冲。
+    Pulse { turn: i32, ms: u64 },
+}
+
+/// 停稳后的精对准(第14次修改):进线并停稳之后,球心离对准列还远就先不下爪,单发一个小转再量。
+///
+/// 调用时机是 `grab_hold` 已经给出 `fired`(车进了居中门限、停稳且驻留到点)。此时:
+/// - 偏差 ≤ `AIM_TIGHT_PX` → 下爪;
+/// - 不在可抓带 → 交给 `start_grab`(太近后退 / 停短回追),别在错误的距离上浪费对准;
+/// - 否则等车头真停住(近两帧偏差几乎不变)→ 朝球心发一发原地转脉冲。脉冲之后由调用方重新起算驻留,
+///   车停稳、再次到点时回到这里复判;最多 `AIM_MAX_PULSES` 发、`AIM_TIMEOUT_MS`,用完照旧下爪。
+///
+/// 每一发之后比较起点偏差:没动就给转速加一档(静摩擦),动了就撤 —— 与追球的原地转卡死自救同一个思路。
+fn fine_aim_step(
+    robot: &mut RobotState,
+    offset: i32,
+    image_w: i32,
+    area: f32,
+    now: Instant,
+    cfg: &config::Config,
+) -> FineAim {
+    let since = *robot.aim_since.get_or_insert(now);
+    if now.duration_since(since) >= Duration::from_millis(AIM_TIMEOUT_MS) {
+        return FineAim::Fire;
+    }
+    let tight = scaled_px_in(AIM_TIGHT_PX, image_w, &cfg.chassis);
+    if offset.abs() <= tight {
+        return FineAim::Fire;
+    }
+    // 不在可抓带:距离的事先解决(太近要退、停短要再爬),退/爬完了自然会回到这里。
+    if area >= cfg.grab.grab_area_max || area < cfg.grab.grab_area || robot.aim_pulses >= AIM_MAX_PULSES {
+        return FineAim::Fire;
+    }
+    // 车头必须已经停住才量:脉冲之后的余转还在带着球走。
+    let [prev, prev2] = robot.aim_prev;
+    let still = prev.is_some_and(|p| (p - offset).abs() <= AIM_STABLE_PX)
+        && prev2.is_some_and(|p| (p - offset).abs() <= AIM_STABLE_PX);
+    if !still {
+        return FineAim::Wait;
+    }
+    // 上一发的效果(第一发没有参照):朝中线走了多少像素,顺带量出"每 ms 走多少像素"。
+    if let Some(off0) = robot.aim_ref.take() {
+        let progress = (off0 - offset) * off0.signum();
+        if progress >= AIM_STALL_PX {
+            let measured =
+                (progress as f32 / (robot.aim_ms as f32 + AIM_LATENCY_MS)).clamp(0.5, 5.0);
+            robot.aim_gain = if robot.aim_gain > 0.0 {
+                0.5 * (robot.aim_gain + measured)
+            } else {
+                measured
+            };
+            robot.aim_boost = (robot.aim_boost - 2).max(0);
+        } else {
+            robot.aim_boost += AIM_STALL_STEP;
+        }
+    }
+    // 通电时长按实测增益反推(扣掉指令延迟),只转剩余偏差的 90%;夹在 AIM_MIN/MAX_MS 之间。
+    let gain = if robot.aim_gain > 0.0 {
+        robot.aim_gain
+    } else {
+        AIM_GAIN_PX_PER_MS
+    };
+    let need = offset.unsigned_abs() as f32 * 0.9 / gain;
+    let ms = need.clamp(AIM_MIN_MS as f32, AIM_MAX_MS as f32).round() as u64;
+    // 卡死加成:没转起来就给转速加一档,总加成不超过原地转的卡死上限。
+    let boost = robot.aim_boost.clamp(0, PIVOT_STALL_BOOST_MAX);
+    let polarity = if cfg.chassis.turn_reverse { -1 } else { 1 };
+    let turn = steer_turn(
+        offset.signum(),
+        cfg.chassis.turn_pulse_speed.max(20) + boost,
+        polarity,
+    );
+    robot.aim_pulses += 1;
+    robot.aim_ref = Some(offset);
+    robot.aim_ms = ms;
+    FineAim::Pulse { turn, ms }
 }
 
 /// 近距无进展看门狗:任何基于模型的静摩擦补偿都可能在新地面/低电量下失效,这条是兜底。
@@ -2101,17 +2427,40 @@ fn approach_speed(area_ratio: f32) -> i32 {
 
 /// 后退脉冲结束后的静止观测窗(ms):车已刹停,等抓取序列期间持续观测的
 /// EMA 吃进几帧新读数再复判。没有这段窗,复判用的还是后退前的贴脸读数,
-/// 就会一段接一段无限退。
+/// 就会一段接一段无限退。第14次修改起它只是下限:窗到期后还要读数连续稳定
+/// (`backoff_settled`)才算停稳,因为刹车滞后约 0.27s,车这时常常还在倒滑。
 const BACKOFF_SETTLE_MS: u64 = 200;
 
-/// 一段后退脉冲:墙钟定时跑满 `grab_backoff_ms`,结束立即刹车。
+/// 一段后退脉冲:墙钟定时跑满 `ms`,结束立即刹车。
 ///
 /// 旧实现由逐帧状态机推进(每帧发一次后退、下一帧才判断到期),而 ESP32 锁存
 /// 目标速度 —— 帧一卡轮子就跟着多转一段,"偶尔大幅后退"就是这么来的。
-fn backoff_pulse(motor: &mut Motor) {
+fn backoff_pulse(motor: &mut Motor, ms: u64) {
     let speed = -config::get().chassis.backward_speed;
-    drive_for(motor, speed, speed, config::get().grab.grab_backoff_ms);
+    drive_for(motor, speed, speed, ms.max(20));
     motor.hard_stop();
+}
+
+/// 后退观测窗的"停稳"判定(第14次修改):最短窗到期后,原始面积比连续 `BACKOFF_STABLE_FRAMES` 帧
+/// 变化不超过 `BACKOFF_STABLE_AREA` 才算车已停住;超过最长窗还在变(球被碰走/读数异常)就按现有
+/// 读数硬判,不能无限等。调用方保证每帧都已刷新 `backoff_raw`/`backoff_raw_prev`。
+fn backoff_settled(robot: &mut RobotState, now: Instant, until: Instant) -> bool {
+    if now < until {
+        return false;
+    }
+    if now >= until + Duration::from_millis(BACKOFF_SETTLE_MAX_MS) {
+        return true;
+    }
+    let stable_now = match (robot.backoff_raw, robot.backoff_raw_prev) {
+        (Some(raw), Some(prev)) => (raw - prev).abs() <= BACKOFF_STABLE_AREA,
+        _ => false,
+    };
+    robot.backoff_stable = if stable_now {
+        robot.backoff_stable.saturating_add(1)
+    } else {
+        0
+    };
+    robot.backoff_stable >= BACKOFF_STABLE_FRAMES
 }
 
 /// 确认够近且居中后进入抓取序列。太近的话先安排一段后退,否则直接开始左转微调。
@@ -2128,6 +2477,8 @@ fn start_grab(robot: &mut RobotState, area_ratio: f32) {
         ));
         // 停进了"太近"区:这一轮余下的逼近多扣一半滑行(预测偏短)。
         robot.lead_scale = (robot.lead_scale * 1.5).min(LEAD_SCALE_MAX);
+        // 第14次修改:第一发只退一小步,停稳后看读数够不够,不够下一发再加长。
+        robot.backoff_ms = cfg.grab.grab_backoff_ms.max(20);
         robot.grab_phase = GrabPhase::Backoff;
     } else {
         blackbox_log(&format!(
@@ -2259,27 +2610,53 @@ fn advance_grab(robot: &mut RobotState, motor: &mut Motor, arm: &mut Arm, bucket
 
         GrabPhase::Backoff => {
             // 后退脉冲必须按墙钟跑完:位移是硬输出,不能由帧节奏决定。
-            backoff_pulse(motor);
+            backoff_pulse(motor, robot.backoff_ms);
+            robot.backoff_stable = 0;
             robot.grab_phase = GrabPhase::BackoffSettle {
                 until: Instant::now() + Duration::from_millis(BACKOFF_SETTLE_MS),
             };
         }
 
         GrabPhase::BackoffSettle { until } => {
-            if now < until {
+            // 第14次修改:最短窗到期还不够,要等读数连续稳定(车真的停住了)再复判。
+            if now < until || !backoff_settled(robot, now, until) {
                 return;
             }
             // 车已静止:用这几帧观测到的 ema 复判距离。旧版这里直接进盲转,
             // 盲退位移就是抓取距离的变量。
             motor.hard_stop();
-            match backoff_next(
+            let next = backoff_next(
                 robot.gate.ema,
                 robot.ball_clipped,
                 &cfg,
                 robot.backoff_retries,
-            ) {
+            );
+            let next = match next {
+                // 停稳了却没看到球(最近一帧没有读数):不知道退到了哪儿,不盲抓。
+                _ if robot.backoff_raw.is_none() => {
+                    blackbox_log(&format!(
+                        "[grab] backoff ball not seen (ema={:.3}) -> re-approach",
+                        robot.gate.ema
+                    ));
+                    BackoffNext::Abort
+                }
+                // 退完了球心却不在对准列上:这时候下爪落点偏(12-19 晚视频:空爪落在球侧后 3~4cm),
+                // 回追球由转向闭环重新对准,再按正常停车点抓。
+                BackoffNext::Turn if robot.backoff_offcentre => {
+                    blackbox_log(&format!(
+                        "[grab] backoff off-centre (ema={:.3}) -> re-approach",
+                        robot.gate.ema
+                    ));
+                    BackoffNext::Abort
+                }
+                other => other,
+            };
+            match next {
                 BackoffNext::ReBackoff => {
                     robot.backoff_retries += 1;
+                    // 没退够:下一发按倍数加长,退多少由停稳后的读数说了算。
+                    robot.backoff_ms = ((robot.backoff_ms as f32 * BACKOFF_ESCALATE) as u64)
+                        .clamp(20, BACKOFF_MAX_MS);
                     eprintln!(
                         "[grab] still too close (ema={:.3} clipped={}), backing up again {}/{}",
                         robot.gate.ema,
@@ -2485,15 +2862,20 @@ fn sleep_us(us: u64) {
 #[cfg(test)]
 mod tests {
     use super::{
-        BackoffNext, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR, CORRECT_SETTLE_MS,
-        GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GRAB_STOP_AREA, GrabGate, GrabPhase, LANE_BREAK_PX,
-        RobotState, RobotStatus, ScanSearch, SteerPhase, TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS,
-        TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep,
+        BackoffNext, AIM_LATENCY_MS, AIM_MAX_MS, AIM_MAX_PULSES, AIM_MIN_MS, AIM_STALL_STEP,
+        AIM_TIMEOUT_MS, AIM_TIGHT_PX, BACKOFF_ESCALATE, BACKOFF_MAX_MS, BACKOFF_SETTLE_MAX_MS,
+        BACKOFF_STABLE_FRAMES, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR,
+        CORRECT_SETTLE_MS, GATE_LEAD_MAX_SPEED, GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GRAB_STOP_AREA,
+        NEAR_PULSE_MAX_MS, NEAR_PULSE_MIN_MS, GrabGate, GrabPhase, LANE_BREAK_PX, RobotState,
+        RobotStatus, SPEED_RECENT_TTL_MS, ScanSearch, SteerPhase, TURN_INPLACE_AREA,
+        TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
+        TURN_PULSE_SPEED_DIFF, TurnStep, track_real_speed,
         advance_grab, advance_steer_phase, approach_speed, backoff_next, ball_bottom_clipped,
         blind_turn_plan, blind_turn_sequence, brake_scale, bucket_search_hint, copy_file_synced,
-        finish_grab, grab_hold, grab_turn_wheels, is_target_switch, proximity_center_margin, pulse_ms,
-        scan_wheels, scaled_center_margin, scaled_px, servo_step_with_lon, smooth_turn_amplitude,
-        steer_turn, straight_forward, stuck_watch_check, turn_amplitude, turn_forward_bias,
+        fine_aim_step, finish_grab, grab_hold, grab_turn_wheels, is_target_switch,
+        near_pulse_ms, proximity_center_margin, pulse_ms, scan_wheels, scaled_center_margin,
+        scaled_px, servo_step_with_lon, smooth_turn_amplitude, steer_turn, straight_forward,
+        stuck_watch_check, turn_amplitude, turn_forward_bias, FineAim,
     };
     use crate::arm::{Arm, GrabVerdict};
     use crate::config::{self, GrabTurnDirection};
@@ -2863,6 +3245,7 @@ mod tests {
         let cfg = config::Config::default();
         let mut robot = RobotState {
             grab_phase: GrabPhase::Backoff,
+            backoff_ms: cfg.grab.grab_backoff_ms,
             status: RobotStatus::GrabTennis,
             ..RobotState::default()
         };
@@ -2880,7 +3263,7 @@ mod tests {
         );
     }
 
-    /// 观测窗内不推进(车静止,只累积新读数);到期才按 ema 复判。
+    /// 观测窗内不推进(车静止,只累积新读数);到期且读数连续稳定才按 ema 复判。
     #[test]
     fn backoff_settle_waits_for_fresh_frames_then_rejudges() {
         let cfg = config::Config::default();
@@ -2895,6 +3278,9 @@ mod tests {
                 ema: band,
                 ..GrabGate::default()
             },
+            backoff_raw: Some(band),
+            backoff_raw_prev: Some(band),
+            backoff_stable: BACKOFF_STABLE_FRAMES,
             ..RobotState::default()
         };
         advance_grab(&mut waiting, &mut motor, &mut arm, false);
@@ -2911,12 +3297,374 @@ mod tests {
                 ema: band,
                 ..GrabGate::default()
             },
+            backoff_raw: Some(band),
+            backoff_raw_prev: Some(band),
             ..RobotState::default()
         };
         advance_grab(&mut expired, &mut motor, &mut arm, false);
         assert!(
+            matches!(expired.grab_phase, GrabPhase::BackoffSettle { .. }),
+            "窗到期但读数还没连续稳定(车还在倒滑)不该复判"
+        );
+        advance_grab(&mut expired, &mut motor, &mut arm, false);
+        assert!(
             matches!(expired.grab_phase, GrabPhase::Turn),
-            "落在可抓带内应进盲转"
+            "读数稳定后落在可抓带内应进盲转"
+        );
+    }
+
+    /// 第14次修改:读数还在变就不复判;一直变也不能无限等,最长窗到期按现有读数硬判。
+    #[test]
+    fn backoff_settle_needs_a_stable_reading_but_not_forever() {
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let base = Instant::now();
+        let mut robot = RobotState {
+            grab_phase: GrabPhase::BackoffSettle {
+                until: base - Duration::from_millis(1),
+            },
+            gate: GrabGate {
+                ema: 0.46,
+                ..GrabGate::default()
+            },
+            backoff_raw: Some(0.40),
+            backoff_raw_prev: Some(0.45),
+            ..RobotState::default()
+        };
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }),
+            "面积一帧掉了 0.05:车还在倒滑,不能下爪"
+        );
+        assert_eq!(robot.backoff_stable, 0);
+        // 连续两帧不动才算停稳。
+        robot.backoff_raw_prev = robot.backoff_raw;
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }));
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Turn),
+            "读数连续稳定:按 ema 复判,落在带内应下爪"
+        );
+
+        let mut drifting = RobotState {
+            grab_phase: GrabPhase::BackoffSettle {
+                until: base - Duration::from_millis(BACKOFF_SETTLE_MAX_MS + 50),
+            },
+            gate: GrabGate {
+                ema: 0.46,
+                ..GrabGate::default()
+            },
+            backoff_raw: Some(0.40),
+            backoff_raw_prev: Some(0.45),
+            ..RobotState::default()
+        };
+        advance_grab(&mut drifting, &mut motor, &mut arm, false);
+        assert!(
+            matches!(drifting.grab_phase, GrabPhase::Turn),
+            "最长窗已过:按现有读数硬判,不能无限等"
+        );
+    }
+
+    /// 第14次修改:退到带内但球心不在对准列上,不在这里下爪(落点偏),回追球重新对准。
+    #[test]
+    fn backoff_landing_off_centre_re_approaches_instead_of_grabbing() {
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let mut robot = RobotState {
+            grab_phase: GrabPhase::BackoffSettle {
+                until: Instant::now() - Duration::from_millis(1),
+            },
+            gate: GrabGate {
+                ema: 0.46,
+                engaged: true,
+                ..GrabGate::default()
+            },
+            backoff_raw: Some(0.46),
+            backoff_raw_prev: Some(0.46),
+            backoff_stable: BACKOFF_STABLE_FRAMES - 1,
+            backoff_offcentre: true,
+            ..RobotState::default()
+        };
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Idle),
+            "球心偏离对准列:应回到追球,不该进盲转"
+        );
+        assert!(!robot.gate.engaged, "回追球前门控应复位");
+    }
+
+    /// 第14次修改:没退够时下一发脉冲按倍数加长,封顶 `BACKOFF_MAX_MS`;重试用尽仍贴脸就放弃。
+    #[test]
+    fn backoff_pulse_grows_while_still_too_close() {
+        let cfg = config::Config::default();
+        let (mut motor, mut arm) = (Motor::mock(), Arm::mock());
+        let too_close = cfg.grab.grab_area_max + 0.08;
+        let mut robot = RobotState {
+            grab_phase: GrabPhase::BackoffSettle {
+                until: Instant::now() - Duration::from_millis(1),
+            },
+            gate: GrabGate {
+                ema: too_close,
+                engaged: true,
+                ..GrabGate::default()
+            },
+            backoff_raw: Some(too_close),
+            backoff_raw_prev: Some(too_close),
+            backoff_stable: BACKOFF_STABLE_FRAMES - 1,
+            backoff_ms: cfg.grab.grab_backoff_ms.max(20),
+            ..RobotState::default()
+        };
+        let first = robot.backoff_ms;
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Backoff),
+            "停稳后仍太近:再退一发"
+        );
+        let second = ((first as f32 * BACKOFF_ESCALATE) as u64).clamp(20, BACKOFF_MAX_MS);
+        assert_eq!(robot.backoff_ms, second, "第二发按倍数加长");
+        // 跑完这一发(真实脉冲,桩电机)后再次复判:仍太近 → 第三发更长,重试用尽后放弃。
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(matches!(robot.grab_phase, GrabPhase::BackoffSettle { .. }));
+        robot.grab_phase = GrabPhase::BackoffSettle {
+            until: Instant::now() - Duration::from_millis(1),
+        };
+        robot.backoff_stable = BACKOFF_STABLE_FRAMES - 1;
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        let third = ((second as f32 * BACKOFF_ESCALATE) as u64).clamp(20, BACKOFF_MAX_MS);
+        assert_eq!(robot.backoff_ms, third);
+        assert_eq!(robot.backoff_retries, GRAB_BACKOFF_RETRY_MAX);
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        robot.grab_phase = GrabPhase::BackoffSettle {
+            until: Instant::now() - Duration::from_millis(1),
+        };
+        robot.backoff_stable = BACKOFF_STABLE_FRAMES - 1;
+        advance_grab(&mut robot, &mut motor, &mut arm, false);
+        assert!(
+            matches!(robot.grab_phase, GrabPhase::Idle),
+            "重试用尽仍贴脸:放弃本次抓取,回追球重新逼近"
+        );
+    }
+
+    /// 第14次修改:两帧斜率法的"真实速度"只记正向逼近、超时作废;近距爬行段的预测滑停点取它和
+    /// 观测器速度的大者 —— 粘-滑打滑瞬间观测器只报一半。
+    #[test]
+    fn stop_point_prediction_uses_the_recent_real_speed() {
+        let cfg = board_cfg();
+        let t0 = Instant::now();
+        let dt = Duration::from_millis(40);
+        // 40ms 一帧靠近:两帧走了 12mm → 斜率 0.15m/s,而观测器速度只有 0.02(粘-滑打滑的典型读数)。
+        let mut robot = RobotState::default();
+        let obs_a = obs_at(0.130, 0.02);
+        let obs_b = obs_at(0.124, 0.02);
+        let obs_c = obs_at(0.118, 0.02);
+        track_real_speed(&mut robot, &obs_a, t0);
+        let _ = grab_hold(&mut robot, &obs_a, 320, 640, t0, &cfg);
+        track_real_speed(&mut robot, &obs_b, t0 + dt);
+        let _ = grab_hold(&mut robot, &obs_b, 320, 640, t0 + dt, &cfg);
+        assert!(!robot.gate.engaged, "斜率要两帧间隔才形成,这时还没进线");
+        track_real_speed(&mut robot, &obs_c, t0 + 2 * dt);
+        assert_eq!(robot.speed_recent, GATE_LEAD_MAX_SPEED);
+        let _ = grab_hold(&mut robot, &obs_c, 320, 640, t0 + 2 * dt, &cfg);
+        assert!(
+            robot.gate.engaged,
+            "打滑中按真实速度预测滑行:再滑 ~1.8cm 才停,现在就该进线停车"
+        );
+
+        // 对照:不看斜率(旧行为)同一位置不进线 —— 这正是 51 次"太近"的来源。
+        let mut old = RobotState::default();
+        let _ = grab_hold(&mut old, &obs_c, 320, 640, t0, &cfg);
+        assert!(!old.gate.engaged, "观测器 0.02m/s 预测滑行不到 7mm,离停车线还远");
+
+        // 超时作废:0.3s 没再出现更快的斜率,就不继续按旧速度多扣滑行。
+        track_real_speed(
+            &mut robot,
+            &obs_c,
+            t0 + 2 * dt + Duration::from_millis(SPEED_RECENT_TTL_MS + 20),
+        );
+        assert_eq!(robot.speed_recent, 0.0);
+    }
+
+    /// 第14次修改:进线停稳后,球心离对准列不远就直接下爪;离得远先单发一小转,等车头真停住再量。
+    /// 12-19 晚 36 次直接下爪,最终偏差 ≥36px 的 9 次空抓 7 次 —— 那时一扫进 ±92px 的居中门限就下爪。
+    #[test]
+    fn fine_aim_turns_a_little_before_grabbing_when_the_ball_is_off_the_claw_column() {
+        let cfg = board_cfg();
+        let t0 = Instant::now();
+        let mut robot = RobotState::default();
+        // 球在爪子那一列附近:不折腾,立刻下爪。
+        robot.aim_prev = [Some(AIM_TIGHT_PX - 2), Some(AIM_TIGHT_PX)];
+        assert_eq!(
+            fine_aim_step(&mut robot, AIM_TIGHT_PX - 2, 640, 0.45, t0, &cfg),
+            FineAim::Fire
+        );
+        // 偏了 67px(约 1.3cm)、车头已停住:朝球心(左)单发,时长按"球心每 ms 走 2px"反推 90%。
+        robot.aim_prev = [Some(-67), Some(-66)];
+        let amp = cfg.chassis.turn_pulse_speed.max(20);
+        assert_eq!(
+            fine_aim_step(&mut robot, -67, 640, 0.45, t0, &cfg),
+            FineAim::Pulse {
+                turn: -amp,
+                ms: 30
+            }
+        );
+        assert_eq!((robot.aim_pulses, robot.aim_ref, robot.aim_ms), (1, Some(-67), 30));
+        // 脉冲之后车头还在转:只等,不重复发,上一发的参照留到能量的时候。
+        robot.aim_prev = [Some(-50), Some(-67)];
+        assert_eq!(
+            fine_aim_step(&mut robot, -45, 640, 0.45, t0 + Duration::from_millis(200), &cfg),
+            FineAim::Wait
+        );
+        assert_eq!(robot.aim_pulses, 1, "车头没停住不再发");
+        assert_eq!(robot.aim_ref, Some(-67));
+        // 停住了但还偏 45px:这一发实测 22px/30ms,按新增益加长,再发一发。
+        robot.aim_prev = [Some(-45), Some(-45)];
+        let gain = (22.0f32 / (30.0 + AIM_LATENCY_MS)).clamp(0.5, 5.0);
+        let want = (45.0 * 0.9 / gain).clamp(AIM_MIN_MS as f32, AIM_MAX_MS as f32).round() as u64;
+        assert_eq!(
+            fine_aim_step(&mut robot, -45, 640, 0.45, t0 + Duration::from_millis(700), &cfg),
+            FineAim::Pulse {
+                turn: -amp,
+                ms: want
+            }
+        );
+        assert!((robot.aim_gain - gain).abs() < 1e-4, "按上一发实测增益修正时长");
+        assert_eq!(robot.aim_pulses, 2);
+        // 转进带内:下爪。
+        robot.aim_prev = [Some(-12), Some(-12)];
+        assert_eq!(
+            fine_aim_step(&mut robot, -12, 640, 0.45, t0 + Duration::from_millis(1200), &cfg),
+            FineAim::Fire
+        );
+    }
+
+    /// 停稳后对准的兜底:次数或时间用完、球不在可抓带,都照旧交给下爪(由它判太近/停短),不会卡住。
+    #[test]
+    fn fine_aim_never_blocks_the_grab() {
+        let cfg = board_cfg();
+        let now = Instant::now();
+        let mut robot = RobotState::default();
+        robot.aim_prev = [Some(-67), Some(-67)];
+        assert_eq!(
+            fine_aim_step(&mut robot, -67, 640, 0.60, now, &cfg),
+            FineAim::Fire,
+            "太近:先后退,不在错误的距离上对准"
+        );
+        assert_eq!(
+            fine_aim_step(&mut robot, -67, 640, 0.30, now, &cfg),
+            FineAim::Fire,
+            "停短:先回追"
+        );
+        robot.aim_pulses = AIM_MAX_PULSES;
+        assert_eq!(
+            fine_aim_step(&mut robot, -67, 640, 0.45, now, &cfg),
+            FineAim::Fire,
+            "发数用完照旧下爪"
+        );
+        robot.aim_pulses = 0;
+        robot.aim_since = Some(now - Duration::from_millis(AIM_TIMEOUT_MS + 1));
+        assert_eq!(
+            fine_aim_step(&mut robot, -67, 640, 0.45, now, &cfg),
+            FineAim::Fire,
+            "时间用完照旧下爪"
+        );
+        // 读数一直在跳(车头没停 / 球被碰动):只等,到时限再照旧下爪。
+        let mut jitter = RobotState::default();
+        jitter.aim_prev = [Some(-67), Some(-5)];
+        assert_eq!(
+            fine_aim_step(&mut jitter, -67, 640, 0.45, now, &cfg),
+            FineAim::Wait
+        );
+        assert_eq!(jitter.aim_pulses, 0, "车头没停住不发脉冲");
+    }
+
+    /// 转不动的自救:一发下去偏差没变 → 下一发转速加一档;转过头 → 按实测增益反推时长往回转。
+    #[test]
+    fn fine_aim_learns_the_pulse_and_boosts_when_stuck() {
+        let cfg = board_cfg();
+        let now = Instant::now();
+        let amp = cfg.chassis.turn_pulse_speed.max(20);
+        let mut robot = RobotState::default();
+        robot.aim_prev = [Some(-90), Some(-90)];
+        // 90 × 0.9 / 2 = 40.5ms。
+        assert_eq!(
+            fine_aim_step(&mut robot, -90, 640, 0.45, now, &cfg),
+            FineAim::Pulse {
+                turn: -amp,
+                ms: 41
+            }
+        );
+        // 车没动:偏差没变 → 下一发转速 +4,时长照旧按初值增益反推。
+        robot.aim_prev = [Some(-90), Some(-90)];
+        assert_eq!(
+            fine_aim_step(&mut robot, -90, 640, 0.45, now, &cfg),
+            FineAim::Pulse {
+                turn: -(amp + AIM_STALL_STEP),
+                ms: 41
+            }
+        );
+        assert_eq!(robot.aim_boost, AIM_STALL_STEP);
+        // 转过头到另一侧 +75(一共走了 165px):实测增益 165/(41+10),往回转的时长按它反推。
+        robot.aim_prev = [Some(75), Some(75)];
+        let gain = (165.0f32 / (41.0 + AIM_LATENCY_MS)).clamp(0.5, 5.0);
+        let want = (75.0 * 0.9 / gain).clamp(AIM_MIN_MS as f32, AIM_MAX_MS as f32).round() as u64;
+        assert_eq!(
+            fine_aim_step(&mut robot, 75, 640, 0.45, now, &cfg),
+            FineAim::Pulse {
+                turn: amp + AIM_STALL_STEP - 2,
+                ms: want
+            }
+        );
+        assert!((robot.aim_gain - gain).abs() < 1e-4);
+        assert_eq!(robot.aim_boost, AIM_STALL_STEP - 2, "转起来了,转速加成撤两档");
+    }
+
+    /// 第14次修改:近距原地转脉冲按墙钟跑完 —— 时长与偏差成正比,夹在 near_pulse_min/max_ms;
+    /// 脉冲在这一帧就结束(进静置相位),不再被 ESP32 保持到下一帧。原先它实际通电一整个帧周期
+    /// (调试模式 55~180ms),一发让球心走 60~350px,修 25~55px 的偏差必然过冲。
+    #[test]
+    fn near_inplace_pulses_run_on_the_wall_clock() {
+        let chassis = &config::Config::default().chassis;
+        let mut p = RobotState::default();
+        p.steer_phase = SteerPhase::Correcting {
+            until: Instant::now() + Duration::from_millis(200),
+            dir: -1,
+        };
+        let amp = chassis.turn_pulse_speed;
+        // 250 × 53/320 × (1-0.35) ≈ 27ms。
+        assert_eq!(near_pulse_ms(&p, 0, -amp, amp, -53, W, 0.35, chassis), Some(27));
+        assert_eq!(
+            near_pulse_ms(&p, 0, -amp, amp, -20, W, 0.35, chassis),
+            Some(NEAR_PULSE_MIN_MS),
+            "偏差再小也不短于下限"
+        );
+        assert_eq!(near_pulse_ms(&p, 0, -amp, amp, -112, W, 0.20, chassis), Some(NEAR_PULSE_MAX_MS));
+        assert_eq!(
+            near_pulse_ms(&p, 0, -amp, amp, -228, W, 0.28, chassis),
+            None,
+            "大方位角对准仍由逐帧相位推进"
+        );
+        assert_eq!(
+            near_pulse_ms(&p, 1, -amp, amp, -53, W, 0.35, chassis),
+            None,
+            "脉冲进行中的帧不重复起脉冲"
+        );
+        assert_eq!(
+            near_pulse_ms(&p, 0, 20, 8, -53, W, 0.35, chassis),
+            None,
+            "行驶中的差速修正不走这条路"
+        );
+
+        let mut robot = RobotState::default();
+        let motor = &mut Motor::mock();
+        let lon = crate::chase::LongitudinalCmd {
+            forward_cmd: 15,
+            ..crate::chase::LongitudinalCmd::default()
+        };
+        let speed = config::get().chassis.turn_pulse_speed;
+        let (l, r, hs) = servo_step_with_lon(-100, Some(-100), W, 0.35, false, lon, &mut robot, motor);
+        assert_eq!((l, r, hs), (-speed, speed, false));
+        assert!(
+            matches!(robot.steer_phase, SteerPhase::Settling { .. }),
+            "脉冲已按墙钟跑完:直接进静置相位"
         );
     }
 

@@ -96,17 +96,48 @@ pub(crate) const BUCKET_MIN_AREA_FULLRES: i32 = 1000;
 // 贴桶时爪子离桶沿只有约 1cm 余量,斜着进去必然挂沿/把桶顶偏(12-19 下午:一次趋近桶心偏了
 // 138px 仍直冲,推着桶走了 4 秒;一次从侧后方贴桶,松爪后机械臂被桶沿带住)。所以桶面积比
 // ≥ 此值(约 0.6m 内)且桶心偏离中线超过 `BUCKET_ALIGN_TOL_PX` 时,先停住、原地转脉冲把桶心
-// 对到中线,再直线趋近。对正只做一次,超时就按现状继续(不许它在桶前原地磨蹭)。
+// 对到中线,再直线趋近。超时/次数用尽就按现状继续(不许它在桶前原地磨蹭)。
 const BUCKET_ALIGN_AREA: f32 = 0.20;
 /// 到了这个面积(约 40cm 内)就不再原地转:举着球的爪子在车头前十几厘米,贴着桶转会被桶沿碰掉。
 const BUCKET_ALIGN_MAX_AREA: f32 = 0.40;
 const BUCKET_ALIGN_TOL_PX: i32 = 40;
-// 与扫桶同档(32 ≈ 31.8% PWM,实测确实转得起来):300ms 一拍约 40° → 100ms 约 13°。
-const BUCKET_ALIGN_TURN_SPEED: i32 = 32;
-/// 原地转脉冲时长 = 偏差(px) × 此值,夹在 60~260ms。
-const BUCKET_ALIGN_MS_PER_PX: f32 = 1.0;
-const BUCKET_ALIGN_SETTLE_MS: u64 = 250;
-const BUCKET_ALIGN_TIMEOUT_MS: u64 = 2500;
+
+// ── 第14次修改(12-19 晚 3×6 分钟):对正要"准",不只是"能到" ─────────────────────
+// 逐帧日志里原地对正的同一档脉冲:60ms 有时转 6°、有时转 14°;155ms 一发转了 35°,紧跟着的反向
+// 脉冲却几乎不动(静摩擦 + 余转),偏差 −200→+113→+166 这样一来一回要 3~6 拍才收敛,偶发超时。
+// 改成闭环小步:
+//   1. 转速用追球原地转那一档(`[chassis] turn_pulse_speed`,实测"确定能转起来"的最低档),转不动逐发加成;
+//   2. 每发之后等读数连续两帧稳定再量(余转 ~2~6°);
+//   3. 时长按"上一发实际转了多少"(学到的增益)反推,只转剩余偏差的 85%,不过冲。
+/// 增益初值(px/ms):cmd 26 比原来的 cmd 32 慢,先按旧值(1.0)的六成起算,第一发之后就用实测值。
+const BUCKET_ALIGN_GAIN_PX_PER_MS: f32 = 0.6;
+const BUCKET_ALIGN_GAIN_MIN: f32 = 0.2;
+const BUCKET_ALIGN_GAIN_MAX: f32 = 2.5;
+/// 每发只转剩余偏差的这个比例:宁多一发小步,不过冲。
+const BUCKET_ALIGN_AIM_FRAC: f32 = 0.85;
+const BUCKET_ALIGN_MIN_MS: u64 = 50;
+const BUCKET_ALIGN_MAX_MS: u64 = 220;
+/// 脉冲后的静置:最短(等余转),之后还要读数连续两帧稳定;最长兜底。
+const BUCKET_ALIGN_SETTLE_MS: u64 = 300;
+const BUCKET_ALIGN_SETTLE_MAX_MS: u64 = 700;
+const BUCKET_ALIGN_STABLE_PX: i32 = 12;
+const BUCKET_ALIGN_MAX_PIVOTS: u8 = 6;
+const BUCKET_ALIGN_TIMEOUT_MS: u64 = 5000;
+/// 一发之后偏差至少变了这么多像素才算"转起来了";没变就在转速上加一档(封顶见 `PIVOT_STALL_BOOST_MAX`)。
+const BUCKET_ALIGN_STALL_PX: i32 = 15;
+const BUCKET_ALIGN_STALL_STEP: i32 = 4;
+const BUCKET_ALIGN_SPEED_MAX: i32 = 40;
+/// 贴近阶段(面积 ≥ 此值,约 25cm 内)桶框开始出画、桶心读数不可靠,而比例差速还会按它大幅摆:
+/// 这时不再追桶心,差速只留 ±BUCKET_LOCK_BIAS 的微调,车头按对正时的朝向直线贴上去。
+const BUCKET_LOCK_AREA: f32 = 0.33;
+const BUCKET_LOCK_BIAS: i32 = 2;
+/// 远桶(面积比 < 此值,约 1.3m 外)行驶中检不出、停住才检出(12-19 晚第 1 轮:面积 0.015 的桶
+/// 一开动就连丢 7~11 帧,一次找桶 54 秒)。这么远就"走一拍、停一拍":照上一眼的偏差盲走一拍,
+/// 停稳看两帧再修方向。慢一点,但每一拍都在靠近,不会走走停停原地耗。
+const BUCKET_FAR_AREA: f32 = 0.028;
+const BUCKET_FAR_DRIVE_MS: u64 = 400;
+const BUCKET_FAR_LOOK_MS: u64 = 200;
+const BUCKET_FAR_LOOK_FRAMES: u8 = 2;
 /// 找桶满两圈没见桶:倒一下再扫(桶可能近到出了视野)。
 const BUCKET_SCAN_TURNS_BEFORE_MOVE: u16 = 2;
 const BUCKET_SCAN_REVERSE_MS: u64 = 600;
@@ -817,7 +848,13 @@ fn bucket_approach_command(area_ratio: f32, cx: i32, half_w: i32, polarity: i32)
     } else {
         (cfg.k_turn * off as f32 / half_w as f32) as i32
     };
-    let bias = bias.clamp(-cfg.max_bias, cfg.max_bias) * polarity;
+    // 第14次修改:贴近阶段桶框出画、桶心读数不可靠,差速只留微调,直线贴上去(见 `BUCKET_LOCK_*`)。
+    let max_bias = if area_ratio >= BUCKET_LOCK_AREA {
+        cfg.max_bias.min(BUCKET_LOCK_BIAS)
+    } else {
+        cfg.max_bias
+    };
+    let bias = bias.clamp(-max_bias, max_bias) * polarity;
     let spd = if area_ratio >= cfg.area_brake {
         brake_spd
     } else {
@@ -908,14 +945,39 @@ pub enum BucketPhase {
     Backoff { until: Instant, then_home: bool },
 }
 
-/// 趋近前原地对正的状态(`BUCKET_ALIGN_*`)。
+/// 趋近前原地对正的状态(`BUCKET_ALIGN_*`;第14次修改起是"小步 + 学增益 + 停稳再测"的闭环)。
 #[derive(Clone, Copy, Debug, Default)]
 struct AlignState {
-    /// 已对正(或超时放弃),之后不再停。
+    /// 已对正(或超时/次数用尽放弃),之后不再停。
     done: bool,
+    /// 第一次停下来对正的时刻:总时长上限的基准。
     since: Option<Instant>,
-    /// 原地转脉冲之后的静置截止时刻。
+    /// 原地转脉冲之后的最短静置截止时刻。
     until: Option<Instant>,
+    /// 上一帧的偏差与连续稳定帧数:静置到期后,偏差不再变了才量。
+    prev_off: Option<i32>,
+    stable: u8,
+    /// 已发脉冲数、学到的增益(px/ms)、卡死加成(cmd)、上一发脉冲起点的偏差与时长。
+    pivots: u8,
+    gain: f32,
+    boost: i32,
+    last: Option<(i32, u64)>,
+}
+
+/// 远桶"走一拍、停一拍"逼近的状态(见 `BUCKET_FAR_*`)。
+#[derive(Clone, Copy, Debug, Default)]
+struct FarApproach {
+    /// 有值 = 正在盲走一拍,值是这一拍的截止时刻。
+    drive_until: Option<Instant>,
+    /// 停住看画的起始时刻与已看帧数。
+    look_since: Option<Instant>,
+    look_frames: u8,
+}
+
+impl FarApproach {
+    fn driving(&self, now: Instant) -> bool {
+        self.drive_until.is_some_and(|until| now < until)
+    }
 }
 
 /// 桶流程的全部状态。必须保持 `Copy` —— `RobotState` 依赖它。
@@ -938,6 +1000,8 @@ pub struct BucketTrack {
     expect_steps: u16,
     /// 趋近前原地对正的状态。
     align: AlignState,
+    /// 远桶"走一拍、停一拍"逼近的状态。
+    far: FarApproach,
     /// 可选上层规划器指定的搜索方向覆盖（None 时沿用配置文件 `search_direction`）。
     search_dir_override: Option<config::BucketSearchDirection>,
     /// 可选上层规划器选定的目标桶 ID（0 或 1，供 1~2 桶日志/锚点追踪）。
@@ -956,6 +1020,7 @@ impl Default for BucketTrack {
             scan: crate::robot::ScanSearch::default(),
             expect_steps: 0,
             align: AlignState::default(),
+            far: FarApproach::default(),
             search_dir_override: None,
             target_bucket_id: None,
         }
@@ -983,6 +1048,7 @@ impl BucketTrack {
         self.prev_drive = (0, 0);
         self.expect_steps = expect_steps;
         self.align = AlignState::default();
+        self.far = FarApproach::default();
         // 先看清眼前再起转:抓完球车本来是停着的,停稳"至少两帧"这一条就够了,不再额外等。
         self.scan.stop();
         self.scan.look_first(0);
@@ -1041,43 +1107,154 @@ impl BucketTrack {
 
     /// 趋近途中桶心还偏离中线:停住,用原地转脉冲把它对到中线,再继续直线趋近(见 `BUCKET_ALIGN_*`)。
     /// 返回 `true` = 这一帧在对正/静置,只刹车,调用方不要再发趋近指令。
-    fn align_offcenter(&mut self, motor: &mut Motor, now: Instant, off: i32, area: f32) -> bool {
+    ///
+    /// 第14次修改起是闭环小步:每发之后等读数连续两帧稳定再量;时长按上一发实测的增益反推,
+    /// 只转剩余偏差的 85%;转不动就加转速。实测同一档脉冲时转时不转、转起来又一发过冲,
+    /// 开环的"偏差 × 固定系数"对不准。
+    fn align_offcenter(
+        &mut self,
+        motor: &mut Motor,
+        now: Instant,
+        off: i32,
+        area: f32,
+        chassis: &config::ChassisConfig,
+    ) -> bool {
         if self.align.done || area < BUCKET_ALIGN_AREA || area >= BUCKET_ALIGN_MAX_AREA {
             return false;
         }
         if let Some(until) = self.align.until {
             motor.hard_stop();
+            // 最短静置期之内只记录不计数:余转还在带着桶心走。
+            let stable_now = self
+                .align
+                .prev_off
+                .is_some_and(|p| (p - off).abs() <= BUCKET_ALIGN_STABLE_PX);
+            self.align.prev_off = Some(off);
             if now < until {
+                self.align.stable = 0;
+                return true;
+            }
+            self.align.stable = if stable_now {
+                self.align.stable.saturating_add(1)
+            } else {
+                0
+            };
+            let overdue = now >= until + Duration::from_millis(BUCKET_ALIGN_SETTLE_MAX_MS);
+            if self.align.stable < 2 && !overdue {
                 return true;
             }
             self.align.until = None;
+            self.align.stable = 0;
+            self.align.prev_off = None;
         }
         if off.abs() <= BUCKET_ALIGN_TOL_PX {
             self.align.done = true;
             crate::robot::blackbox_log(&format!(
-                "[bucket] aligned off={off} area={area:.3} -> approach"
+                "[bucket] aligned off={off} area={area:.3} pivots={} gain={:.2} -> approach",
+                self.align.pivots, self.align.gain
             ));
             return false;
         }
         let since = *self.align.since.get_or_insert(now);
-        if now.duration_since(since) >= Duration::from_millis(BUCKET_ALIGN_TIMEOUT_MS) {
+        if self.align.pivots >= BUCKET_ALIGN_MAX_PIVOTS
+            || now.duration_since(since) >= Duration::from_millis(BUCKET_ALIGN_TIMEOUT_MS)
+        {
             self.align.done = true;
             crate::robot::blackbox_log(&format!(
-                "[bucket] align timeout off={off} area={area:.3} -> approach anyway"
+                "[bucket] align give up off={off} area={area:.3} pivots={} -> approach anyway",
+                self.align.pivots
             ));
             return false;
         }
+        // 上一发的效果:朝中线走了多少像素。走了 → 用实测增益(和旧值各半,抗单发抖动);
+        // 没走/走反了 → 静摩擦没破,转速加一档,增益不动。
+        if let Some((off0, ms)) = self.align.last {
+            let progress = (off0 - off) * off0.signum();
+            if progress >= BUCKET_ALIGN_STALL_PX {
+                let measured = (progress as f32 / ms.max(1) as f32)
+                    .clamp(BUCKET_ALIGN_GAIN_MIN, BUCKET_ALIGN_GAIN_MAX);
+                self.align.gain = if self.align.gain > 0.0 {
+                    0.5 * (self.align.gain + measured)
+                } else {
+                    measured
+                };
+                self.align.boost = self.align.boost.saturating_sub(2);
+            } else {
+                self.align.boost = (self.align.boost + BUCKET_ALIGN_STALL_STEP)
+                    .min(crate::robot::PIVOT_STALL_BOOST_MAX);
+            }
+        }
+        let gain = if self.align.gain > 0.0 {
+            self.align.gain
+        } else {
+            BUCKET_ALIGN_GAIN_PX_PER_MS
+        };
+        let ms = ((off.unsigned_abs() as f32 * BUCKET_ALIGN_AIM_FRAC / gain) as u64)
+            .clamp(BUCKET_ALIGN_MIN_MS, BUCKET_ALIGN_MAX_MS);
+        let speed = (chassis.turn_pulse_speed.max(20) + self.align.boost).min(BUCKET_ALIGN_SPEED_MAX);
         // 偏差为正 = 桶在右边 → 右转(左轮正、右轮负),与趋近的比例差速同号。
-        let turn = BUCKET_ALIGN_TURN_SPEED * turn_polarity() * off.signum();
-        let ms = (off.unsigned_abs() as f32 * BUCKET_ALIGN_MS_PER_PX).clamp(60.0, 260.0) as u64;
+        let turn = speed * turn_polarity() * off.signum();
         crate::robot::drive_for(motor, turn, -turn, ms);
         motor.hard_stop();
         self.prev_drive = (0, 0);
+        self.align.pivots += 1;
+        self.align.last = Some((off, ms));
         self.align.until = Some(Instant::now() + Duration::from_millis(BUCKET_ALIGN_SETTLE_MS));
+        self.align.stable = 0;
+        self.align.prev_off = None;
         crate::robot::blackbox_log(&format!(
-            "[bucket] align off={off} area={area:.3} -> pivot {ms}ms"
+            "[bucket] align off={off} area={area:.3} -> pivot {ms}ms @ {speed} (gain={gain:.2} boost={} #{})",
+            self.align.boost, self.align.pivots
         ));
         true
+    }
+
+    /// 远桶逼近(第14次修改,见 `BUCKET_FAR_*`):这一拍在走就照走完;走完/还没走就刹住看,
+    /// 看够两帧且停稳 `BUCKET_FAR_LOOK_MS` 后按刚量到的偏差起下一拍。调用方保证 `area < BUCKET_FAR_AREA`。
+    fn far_approach(&mut self, motor: &mut Motor, now: Instant, area: f32, cx: i32, width: i32) {
+        if let Some(until) = self.far.drive_until {
+            if now < until {
+                self.drive_toward(motor, area, cx, width);
+                return;
+            }
+            // 这一拍走完:刹住,开始看。
+            self.far.drive_until = None;
+            self.far.look_since = Some(now);
+            self.far.look_frames = 0;
+            self.prev_drive = (0, 0);
+        }
+        motor.hard_stop();
+        let since = *self.far.look_since.get_or_insert(now);
+        self.far.look_frames = self.far.look_frames.saturating_add(1);
+        let looked = now.duration_since(since) >= Duration::from_millis(BUCKET_FAR_LOOK_MS)
+            && self.far.look_frames >= BUCKET_FAR_LOOK_FRAMES;
+        if !looked {
+            return;
+        }
+        self.far.drive_until = Some(now + Duration::from_millis(BUCKET_FAR_DRIVE_MS));
+        self.far.look_since = None;
+        self.far.look_frames = 0;
+        crate::robot::blackbox_log(&format!(
+            "[bucket] far bucket area={:.3} off={} -> drive {}ms",
+            area,
+            cx - width / 2,
+            BUCKET_FAR_DRIVE_MS
+        ));
+        self.drive_toward(motor, area, cx, width);
+    }
+
+    /// 按比例差速朝桶走一步(趋近指令 + 逐帧斜坡)。
+    fn drive_toward(&mut self, motor: &mut Motor, area: f32, cx: i32, width: i32) {
+        let (tl, tr) = bucket_approach_command(area, cx, width / 2, turn_polarity());
+        let (l, rr) = slew_drive(self.prev_drive, (tl, tr), 18);
+        self.prev_drive = (l, rr);
+        motor.drive(l, rr);
+    }
+
+    /// 远桶逼近的"盲走一拍"是否还在进行(单测用)。
+    #[cfg(test)]
+    fn far_driving(&self, now: Instant) -> bool {
+        self.far.driving(now)
     }
 
     /// 收尾：清干净状态并把控制权交回追球。
@@ -1088,6 +1265,7 @@ impl BucketTrack {
         self.deposit_confirm = 0;
         self.cx_ema = None;
         self.prev_drive = (0, 0);
+        self.far = FarApproach::default();
         self.scan.stop();
         crate::robot::blackbox_log("[bucket] done -> back to chase");
         if bucket_log() {
@@ -1335,10 +1513,19 @@ impl BucketTrack {
             BucketPhase::Approaching => {
                 match detect_bucket(frame.pixels, width, height, planar, cfg.min_area_fullres) {
                     None => {
+                        // 远桶"盲走一拍"进行中:这么远行驶中本来就检不出(见 `BUCKET_FAR_*`),照走完
+                        // 这一拍;停住之后还看不到才算丢。
+                        if self.far.driving(now) {
+                            let (l, rr) = self.prev_drive;
+                            motor.drive(l, rr);
+                            return BucketOutcome::Busy;
+                        }
                         self.lost += 1;
                         self.deposit_confirm = 0;
                         self.cx_ema = None;
                         self.align.until = None;
+                        self.align.stable = 0;
+                        self.align.prev_off = None;
                         self.prev_drive = (0, 0);
                         // 丢失期间一律刹稳等桶重现:既不盲冲,也不盲转 —— 转到哪儿由扫描拍决定。
                         motor.hard_stop();
@@ -1373,8 +1560,23 @@ impl BucketTrack {
                                 r.cx
                             }
                         };
+                        // 第14次修改:桶还很远(行驶中检不出)就走一拍停一拍,不进连续趋近。
+                        if r.area_ratio < BUCKET_FAR_AREA {
+                            self.align.until = None;
+                            self.align.stable = 0;
+                            self.align.prev_off = None;
+                            self.far_approach(motor, now, r.area_ratio, cx_smooth, width);
+                            return BucketOutcome::Busy;
+                        }
+                        self.far = FarApproach::default();
                         // 桶心还偏离中线:先停住原地对正再直线趋近(对正/静置帧只刹车)。
-                        if self.align_offcenter(motor, now, cx_smooth - width / 2, r.area_ratio) {
+                        if self.align_offcenter(
+                            motor,
+                            now,
+                            cx_smooth - width / 2,
+                            r.area_ratio,
+                            &full_cfg.chassis,
+                        ) {
                             return BucketOutcome::Busy;
                         }
                         if r.area_ratio >= cfg.area_deposit {
@@ -2192,10 +2394,10 @@ mod tests {
         assert_eq!(bucket_approach_command(0.1, half + 16, half, -1), (24, 26));
         assert_eq!(bucket_approach_command(0.1, W, half, -1), (17, 33));
         assert_eq!(bucket_approach_command(0.1, 0, half, -1), (33, 17));
-        // 制动区同样只镜像方向，不拆速度档。
+        // 制动区同样只镜像方向,不拆速度档(已在贴近段:差速只留 ±BUCKET_LOCK_BIAS 的微调)。
         assert_eq!(
             bucket_approach_command(0.80, half + 160, half, -1),
-            (14, 30)
+            (20, 24)
         );
     }
 
@@ -2209,23 +2411,21 @@ mod tests {
             "进入制动区降到蠕行档"
         );
         assert_eq!(bucket_approach_command(0.90, half, half, 1), (22, 22));
-        // 制动区 + 大偏差:仍是一个向前的小弧,不是原地转。
-        // (参考的 spd=5 在这里会让内轮反转成 13/-3 —— 而两轮都低于能动下限,
-        //  整车根本不动,正是"靠近桶就站住"的成因。)
-        // bias 在 off=160 就顶到 ±8 了(20×160/320 = 10 → 夹到 8)。
-        assert_eq!(bucket_approach_command(0.80, half + 100, half, 1), (28, 16));
-        assert_eq!(bucket_approach_command(0.80, half + 160, half, 1), (30, 14));
+        // 制动区已进入贴近段(面积 ≥ BUCKET_LOCK_AREA,第14次修改):桶框出画、桶心读数不可靠,
+        // 差速只留微调 —— 两轮都在能动档以上,是向前的小弧,不是原地转,更不会站住。
+        assert_eq!(bucket_approach_command(0.80, half + 100, half, 1), (24, 20));
+        assert_eq!(bucket_approach_command(0.80, half + 160, half, 1), (24, 20));
         assert_eq!(
             bucket_approach_command(0.80, half + 160, half, 1),
             bucket_approach_command(0.80, W, half, 1)
         );
-        // 关键不变量:制动力矩全给到偏差那一侧时,外侧轮仍在能动档以上 ——
-        // 车会偏着走,但绝不死住。(内侧轮可能低于下限而拖住,那是允许的。)
         let (l, r) = bucket_approach_command(0.80, half + 160, half, 1);
         assert!(
-            l.max(r) >= MIN_MOVING_SPEED,
-            "两轮都低于能动下限 = 整车死住"
+            l.min(r) >= MIN_MOVING_SPEED,
+            "贴近段两轮都在能动档以上,整车不会死住"
         );
+        // 满幅差速只在贴近之前(参考的 spd=5 会让内轮反转成 13/-3,两轮都低于能动下限)。
+        assert_eq!(bucket_approach_command(0.30, half + 160, half, 1), (33, 17));
     }
 
     // ── 状态机 ────────────────────────────────────────────────────────────
@@ -2586,8 +2786,8 @@ mod tests {
         assert_eq!(rig.track.phase(), BucketPhase::Find);
     }
 
-    /// 桶心偏离中线且已到约 0.6m 内:先停住、原地转脉冲对正,静置后再量,对正到中线之前
-    /// 不发趋近指令。桶已经太近(面积 ≥ 0.40)或还很远(面积 < 0.20)时不在桶前原地转。
+    /// 桶心偏离中线且已到约 0.6m 内:先停住、原地转脉冲对正,脉冲之后要等读数连续稳定再量,
+    /// 对正到中线之前不发趋近指令。桶已经太近(面积 ≥ 0.40)或还很远(面积 < 0.20)时不在桶前原地转。
     #[test]
     fn approach_pivots_to_center_before_closing_in() {
         let mut rig = Rig::new();
@@ -2603,17 +2803,27 @@ mod tests {
         rig.step(&off_center, now);
         assert!(!rig.track.align.done);
         assert!(rig.track.align.until.is_some(), "脉冲之后进入静置");
+        assert_eq!(rig.track.align.pivots, 1);
         // 静置期间只刹车,不趋近。
         assert_eq!(rig.step(&off_center, now), BucketOutcome::Busy);
         std::thread::sleep(Duration::from_millis(BUCKET_ALIGN_SETTLE_MS + 40));
-        // 桶心到了中线(平滑值要几帧跟上):放行,之后不再停。
+        // 最短静置过了,但偏差还在变(车还在余转 / 平滑值还没跟上):照样不量、不发下一发。
         let centered = synthetic(640, 480, PlanarFormat::I420, &[(194, 100, 252, 252)]);
-        for _ in 0..4 {
-            std::thread::sleep(Duration::from_millis(BUCKET_ALIGN_SETTLE_MS + 20));
-            rig.step(&centered, Instant::now());
+        let mut t = Instant::now();
+        assert_eq!(rig.step(&centered, t), BucketOutcome::Busy);
+        assert_eq!(rig.track.align.pivots, 1, "偏差一帧跳了 87px:车还在动,不发下一发");
+        // 桶心到了中线:平滑值几帧跟上、连续两帧稳定后放行,之后不再停。
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(60));
+            t = Instant::now();
+            rig.step(&centered, t);
+            if rig.track.align.done {
+                break;
+            }
         }
         assert!(rig.track.align.done, "对正后不再停");
         assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        assert!(rig.track.align.until.is_none());
 
         // 已经很近(面积 0.42、桶心偏 120px):不在桶前原地转,交给趋近的比例差速。
         let mut near = Rig::new();
@@ -2634,5 +2844,112 @@ mod tests {
         }
         far.step(&small_off, now);
         assert!(far.track.align.until.is_none() && !far.track.align.done);
+    }
+
+    /// 第14次修改:对正是闭环 —— 转不动就加转速;转起来了就用实测增益反推下一发时长,只转剩余的 85%。
+    #[test]
+    fn align_learns_the_pivot_gain_and_boosts_when_stuck() {
+        let chassis = config::ChassisConfig::default();
+        let mut motor = Motor::mock();
+        let area = 0.21;
+        let settle = Duration::from_millis(BUCKET_ALIGN_SETTLE_MS + 40);
+
+        // 第一发:偏 200px,按初值增益 0.6px/ms → 200×0.85/0.6 = 283 → 夹到上限 220ms,不加成。
+        let mut track = BucketTrack::default();
+        assert!(track
+            .align_offcenter(&mut motor, Instant::now(), -200, area, &chassis));
+        assert_eq!(track.align.last, Some((-200, BUCKET_ALIGN_MAX_MS)));
+        assert_eq!(track.align.boost, 0);
+        // 最短静置期之内不量:偏差变了也不发下一发。
+        let early = Instant::now();
+        assert!(track.align_offcenter(&mut motor, early, -100, area, &chassis));
+        assert_eq!(track.align.pivots, 1);
+        std::thread::sleep(settle);
+        // 停稳之后:偏差还在变的那一帧不算稳定,连续两帧不变才量。
+        let still = Instant::now();
+        assert!(track.align_offcenter(&mut motor, still, -60, area, &chassis));
+        assert_eq!(track.align.pivots, 1, "偏差一帧变了 40px:车还在余转,不发下一发");
+        assert!(track.align_offcenter(&mut motor, still, -60, area, &chassis));
+        assert_eq!(track.align.pivots, 1, "才稳定一帧");
+        // 上一发转了 140px/220ms = 0.64px/ms(和初值各半 → 0.62):第二发 = 60×0.85/0.62 ≈ 82ms。
+        assert!(track.align_offcenter(&mut motor, still, -60, area, &chassis));
+        assert_eq!(track.align.pivots, 2);
+        let (_, second_ms) = track.align.last.unwrap();
+        assert!(
+            (70..=100).contains(&second_ms),
+            "按实测增益反推,约 82ms,实际 {second_ms}"
+        );
+
+        // 转不动(停稳后偏差几乎没变)的分支:转速加一档。
+        let mut stuck = BucketTrack::default();
+        assert!(stuck
+            .align_offcenter(&mut motor, Instant::now(), 200, area, &chassis));
+        assert_eq!(stuck.align.boost, 0);
+        std::thread::sleep(settle);
+        let t = Instant::now();
+        assert!(stuck.align_offcenter(&mut motor, t, 195, area, &chassis));
+        assert_eq!(stuck.align.boost, 0, "第一帧只是记下基准,不下结论");
+        assert!(stuck.align_offcenter(&mut motor, t, 195, area, &chassis));
+        assert_eq!(stuck.align.boost, 0, "才稳定一帧,不下结论");
+        assert!(stuck.align_offcenter(&mut motor, t, 195, area, &chassis));
+        assert_eq!(
+            stuck.align.boost, BUCKET_ALIGN_STALL_STEP,
+            "停稳了偏差只变了 5px:静摩擦没破,下一发提速"
+        );
+        assert_eq!(stuck.align.pivots, 2);
+    }
+
+    /// 第14次修改:贴近阶段(面积 ≥ BUCKET_LOCK_AREA)不再追着抖动的桶心打大差速,只留微调直线贴上去。
+    #[test]
+    fn approach_goes_straight_in_once_close() {
+        let half = W / 2;
+        let (far_l, far_r) = bucket_approach_command(0.30, half + 300, half, 1);
+        assert_eq!((far_l - far_r).abs(), 16, "还远:偏差 ±8 的满幅修正");
+        let (near_l, near_r) = bucket_approach_command(0.40, half + 300, half, 1);
+        assert_eq!(
+            (near_l - near_r).abs(),
+            2 * BUCKET_LOCK_BIAS as i32,
+            "贴近:差速压到 ±BUCKET_LOCK_BIAS"
+        );
+        assert!(near_l > 0 && near_r > 0, "两轮都向前,不是原地转");
+    }
+
+    /// 第14次修改:远桶(面积 < BUCKET_FAR_AREA)走一拍停一拍 —— 盲走的一拍里检不出桶不算丢;
+    /// 走完刹住,停稳看够两帧才起下一拍。
+    #[test]
+    fn far_bucket_is_approached_in_stop_and_go_steps() {
+        let mut rig = Rig::new();
+        let now = Instant::now();
+        rig.track.start();
+        // 76×76:面积比 0.019,约 1.5m 外(12-19 晚第 1 轮:这种距离行驶中检不出)。
+        let far_frame = synthetic(640, 480, PlanarFormat::I420, &[(280, 200, 76, 76)]);
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            rig.step(&far_frame, now);
+        }
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        rig.step(&far_frame, now);
+        rig.step(&far_frame, now);
+        assert!(!rig.track.far_driving(now), "还没停稳看够:不起步");
+        std::thread::sleep(Duration::from_millis(BUCKET_FAR_LOOK_MS + 30));
+        let t = Instant::now();
+        rig.step(&far_frame, t);
+        assert!(rig.track.far_driving(t), "看够两帧:朝桶盲走一拍");
+        // 盲走的一拍里行驶中检不出桶:照走,不算丢。
+        rig.step(&no_bucket_frame(), t);
+        assert_eq!(rig.track.lost_count(), 0);
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        // 这一拍走完还没看到桶:刹住,这时才开始数丢帧。
+        let later = t + Duration::from_millis(BUCKET_FAR_DRIVE_MS + 1);
+        rig.step(&no_bucket_frame(), later);
+        assert!(!rig.track.far_driving(later));
+        assert_eq!(rig.track.lost_count(), 1);
+        // 又看到了:回到"停住看"。
+        rig.step(&far_frame, later);
+        assert!(!rig.track.far_driving(later));
+        assert_eq!(rig.track.lost_count(), 0);
+        // 桶近了(面积过了远线):恢复连续趋近。
+        let near = synthetic(640, 480, PlanarFormat::I420, &[(280, 200, 140, 140)]);
+        rig.step(&near, later);
+        assert!(!rig.track.far_driving(later));
     }
 }

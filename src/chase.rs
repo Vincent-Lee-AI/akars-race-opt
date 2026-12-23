@@ -460,7 +460,9 @@ mod tests {
     use super::{
         AlphaBeta1D, ChaseController, ChaseObservation, COAST_DECEL_MPS2, Config, LongitudinalCmd,
     };
-    use crate::robot::{aim_first, grab_hold, steer_decision, stuck_watch_check, RobotState};
+    use crate::robot::{
+        aim_first, grab_hold, steer_decision, stuck_watch_check, track_real_speed, RobotState,
+    };
     use std::time::{Duration, Instant};
 
     /// 离散物理底盘仿真器（按实车 last_run.log 实测地板摩擦标定）：
@@ -712,6 +714,8 @@ mod tests {
             };
 
             let obs = robot.chase.observe(area_use, dt, cfg);
+            // 与实车 `handle_detections` 同序:先记真实速度,再推进门控(第14次修改)。
+            track_real_speed(&mut robot, &obs, now);
             let hold = grab_hold(&mut robot, &obs, cx_use, 640, now, cfg);
             let engaged = robot.gate.engaged;
             let mut next_prev = Some(hold.offset);
