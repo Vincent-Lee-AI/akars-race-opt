@@ -138,9 +138,10 @@ const BUCKET_FAR_AREA: f32 = 0.028;
 const BUCKET_FAR_DRIVE_MS: u64 = 400;
 const BUCKET_FAR_LOOK_MS: u64 = 200;
 const BUCKET_FAR_LOOK_FRAMES: u8 = 2;
-/// 找桶满两圈没见桶:倒一下再扫(桶可能近到出了视野)。
-const BUCKET_SCAN_TURNS_BEFORE_MOVE: u16 = 2;
-const BUCKET_SCAN_REVERSE_MS: u64 = 600;
+/// 找桶满一圈没见桶:倒一下再扫(第 15 次修改:一圈按 13 拍算才够一整圈;倒车的方向正是背离
+/// 球、朝向来时的桶,桶远出检出距离时倒一下就进了视野)。
+const BUCKET_SCAN_TURNS_BEFORE_MOVE: u16 = 1;
+const BUCKET_SCAN_REVERSE_MS: u64 = 800;
 
 /// 调参开关：AKARS_BUCKET_LOG=1 时每帧打印桶状态机的决策（默认关）。
 fn bucket_log() -> bool {
@@ -1067,18 +1068,56 @@ impl BucketTrack {
 
     /// 抓到球抬臂完成后立刻进入扫桶:先停住看一帧,下一帧还没看到才起转。
     pub fn start_and_search(&mut self, motor: &mut Motor) {
-        self.start_and_search_with_hint(motor, None, None, 0);
+        self.start_and_search_with_hint(motor, None, None, 0, 0);
     }
 
+    /// `jump_ms`:"回到来时的桶"(第 15 次修改),按方向记忆桶在车头哪一侧、还差多少度,先朝 `dir`
+    /// 不停看连续转这么久(上层已给逐拍扫留了余量),再停下逐拍扫。0 = 普通扫描。
     pub fn start_and_search_with_hint(
         &mut self,
         motor: &mut Motor,
         bucket_id: Option<usize>,
         dir: Option<config::BucketSearchDirection>,
         expect_steps: u16,
+        jump_ms: u64,
     ) {
         self.start_with_hint(bucket_id, dir, expect_steps);
         motor.hard_stop();
+        self.return_jump(motor, jump_ms);
+    }
+
+    /// 这里只管按墙钟转完、刹住、停稳看清眼前;折合的拍数计入本轮(满一圈才挪车)。
+    fn return_jump(&mut self, motor: &mut Motor, jump_ms: u64) {
+        if jump_ms == 0 {
+            return;
+        }
+        let Some(dir) = self.search_dir_override else {
+            return;
+        };
+        let cfg = config::get();
+        let (tl, tr) = search_wheels_with_dir(
+            &cfg.bucket,
+            config::BucketSearchDirection::Left,
+            turn_polarity(),
+        );
+        let sign = if matches!(dir, config::BucketSearchDirection::Left) {
+            1
+        } else {
+            -1
+        };
+        let spin_ms = u64::from(cfg.chassis.scan_spin_ms.max(1));
+        let steps = ((jump_ms + spin_ms / 2) / spin_ms).min(u64::from(u16::MAX)) as u16;
+        let (l, r) = crate::robot::scan_wheels((tl, tr), sign);
+        crate::robot::drive_for(motor, l, r, jump_ms);
+        motor.hard_stop();
+        self.scan.skip_turns(steps);
+        self.scan.look_first(cfg.chassis.scan_dwell_ms.max(1));
+        crate::robot::blackbox_log(&format!(
+            "[bucket] return jump {} {}ms ({} steps)",
+            dir.label(),
+            jump_ms,
+            steps
+        ));
     }
 
     pub fn active_bucket_id(&self) -> Option<usize> {
@@ -2760,9 +2799,9 @@ mod tests {
     }
 
     /// 找桶不再连续快转,而是"转一拍、停稳至少两帧":起扫先看清眼前,每两帧才起一拍;
-    /// 满两圈没见桶倒一下再扫。
+    /// 满一圈没见桶倒一下再扫(一圈按 `scan_steps_per_turn` 算,第 15 次修改起不再等两圈)。
     #[test]
-    fn find_scans_in_steps_and_reverses_after_two_turns() {
+    fn find_scans_in_steps_and_reverses_after_a_full_turn() {
         let mut rig = Rig::new();
         let mut cfg = scan_cfg();
         cfg.chassis.scan_steps_per_turn = 2;
@@ -2772,18 +2811,77 @@ mod tests {
         assert_eq!(rig.track.scan.turn_steps(), 0, "第一帧不起转:先看清眼前");
         step_cfg(&mut rig, &empty, cfg);
         assert_eq!(rig.track.scan.turn_steps(), 1, "停稳两帧后转了第一拍");
-        for _ in 0..5 {
-            step_cfg(&mut rig, &empty, cfg);
-        }
-        assert_eq!(rig.track.scan.turn_steps(), 3, "每两帧一拍");
-        assert_eq!(rig.track.scan.moves(), 0, "还没满两圈");
         step_cfg(&mut rig, &empty, cfg);
         assert_eq!(
             (rig.track.scan.turn_steps(), rig.track.scan.moves()),
-            (4, 1),
-            "两圈(4 拍)没见桶:倒一下"
+            (1, 0),
+            "第二拍还没停稳"
+        );
+        step_cfg(&mut rig, &empty, cfg);
+        assert_eq!(
+            (rig.track.scan.turn_steps(), rig.track.scan.moves()),
+            (2, 1),
+            "一圈(2 拍)没见桶:倒一下"
+        );
+        for _ in 0..3 {
+            step_cfg(&mut rig, &empty, cfg);
+        }
+        assert_eq!(
+            (rig.track.scan.turn_steps(), rig.track.scan.moves()),
+            (3, 1),
+            "倒完重新看清眼前,再转第三拍"
+        );
+        step_cfg(&mut rig, &empty, cfg);
+        assert_eq!(
+            (rig.track.scan.turn_steps(), rig.track.scan.moves()),
+            (4, 2),
+            "再满一圈再倒一次"
         );
         assert_eq!(rig.track.phase(), BucketPhase::Find);
+    }
+
+    /// 找桶起手"回到来时的桶":按提示的方向不停看连续转指定时长,转完刹住、停稳看清眼前,折合的
+    /// 拍数计入本轮(满一圈才挪车);时长为 0 就是普通扫描,起扫不等。
+    #[test]
+    fn return_jump_spins_then_looks_before_the_stepped_scan() {
+        let mut rig = Rig::new();
+        let t0 = Instant::now();
+        rig.track.start_and_search_with_hint(
+            &mut rig.motor,
+            None,
+            Some(config::BucketSearchDirection::Left),
+            5,
+            750,
+        );
+        assert!(
+            t0.elapsed() >= Duration::from_millis(740),
+            "连续转的时长按墙钟计,实际 {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(
+            rig.track.scan.turn_steps(),
+            3,
+            "750ms 按 300ms 一拍折合 3 拍(四舍五入),计入本轮"
+        );
+        assert!(
+            rig.track.scan.dwell_left_ms().unwrap_or(0) >= 200,
+            "转完先停稳(默认 280ms)看清眼前"
+        );
+
+        let mut rig = Rig::new();
+        rig.track.start_and_search_with_hint(
+            &mut rig.motor,
+            None,
+            Some(config::BucketSearchDirection::Right),
+            4,
+            200,
+        );
+        assert_eq!(rig.track.scan.turn_steps(), 1, "200ms 折合 1 拍");
+
+        let mut plain = Rig::new();
+        plain.track.start_and_search(&mut plain.motor);
+        assert_eq!(plain.track.scan.turn_steps(), 0, "普通扫描不预转");
+        assert_eq!(plain.track.scan.dwell_left_ms(), Some(0), "抓完球车本来就停着:不再额外等");
     }
 
     /// 桶心偏离中线且已到约 0.6m 内:先停住、原地转脉冲对正,脉冲之后要等读数连续稳定再量,

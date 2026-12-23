@@ -31,8 +31,8 @@ use crate::robot::{
     GRAB_RELEASE_MS, GRAB_SETTLE_MS, GRAB_STOP_AREA, GRAB_TURN_COUNT,
     GRAB_TURN_GAP_MS, GRAB_TURN_MS, GRAB_TURN_SPEED, IDLE_SPEED, LANE_BREAK_PX, LOST_GRACE_FRAMES,
     MARGIN_PROXIMITY_GAIN, NEAR_PULSE_MAX_MS, NEAR_PULSE_MIN_MS, PIVOT_OFFSET_PX,
-    PIVOT_STALL_BOOST_MAX, PROXIMITY_DAMP_MIN,
-    REFERENCE_FRAME_WIDTH, SCAN_DWELL_MS, SCAN_SPIN_MS, SCAN_SPEED, SCAN_STEPS_PER_TURN,
+    PIVOT_STALL_BOOST_MAX, PROXIMITY_DAMP_MIN, REFERENCE_FRAME_WIDTH, RETURN_JUMP_LEAD_DEG,
+    SCAN_DWELL_MS, SCAN_SPIN_MS, SCAN_SPEED, SCAN_STEPS_PER_TURN,
     STUCK_BACKOFF_MS, STUCK_TIMEOUT_MS, STUCK_WATCH_Z_M, TURN_INPLACE_AREA,
     TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
     TURN_PULSE_SPEED_DIFF,
@@ -140,8 +140,12 @@ pub struct ChassisConfig {
     pub scan_dwell_ms: u64,
     /// 定点扫描每拍的原地转速度。
     pub scan_speed: i32,
-    /// 转一圈的拍数:找桶的方向记忆按它折算(300ms 一拍约 40°)。
+    /// 转一圈的拍数(300ms 一拍实测约 27°):方向记忆按它折算每拍转角,满一圈挪车也按它数。
     pub scan_steps_per_turn: i32,
+    /// 第15次修改:找桶起手"回到来时的桶",不停看连续转的时长 = (桶的方位 − 它) / 120°/s(封顶见
+    /// robot.rs `RETURN_JUMP_MAX_MS`)。留的角度保证连续转加上刹车余转也不会把桶转出画面,剩下
+    /// 的交给逐拍扫 —— 宁可停下补一拍,别转过头。
+    pub return_jump_lead_deg: f32,
 }
 
 impl Default for ChassisConfig {
@@ -191,6 +195,7 @@ impl Default for ChassisConfig {
             scan_dwell_ms: SCAN_DWELL_MS,
             scan_speed: SCAN_SPEED,
             scan_steps_per_turn: SCAN_STEPS_PER_TURN,
+            return_jump_lead_deg: RETURN_JUMP_LEAD_DEG,
         }
     }
 }
@@ -617,7 +622,9 @@ mod tests {
         assert_eq!(cfg.chassis.scan_spin_ms, 300);
         assert_eq!(cfg.chassis.scan_dwell_ms, 280);
         assert_eq!(cfg.chassis.scan_speed, 32);
-        assert_eq!(cfg.chassis.scan_steps_per_turn, 9);
+        assert_eq!(cfg.chassis.scan_steps_per_turn, 13);
+        // 第 15 次修改:回到来时的桶(位姿记忆 + 找桶起手连续转)。
+        assert_eq!(cfg.chassis.return_jump_lead_deg, 40.0);
         assert_eq!(cfg.grab.grab_home_ms, 750);
         assert_eq!(cfg.grab.grab_turn_speed, 26);
         assert_eq!(cfg.grab.grab_turn_ms, 180);

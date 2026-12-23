@@ -1,16 +1,13 @@
 #!/bin/ash
-# 精简版开机初始化入口（部署至 SD 卡 EXT4 分区的 /usr/bin/chenlongos-init，
-# 原厂镜像中 /usr/bin/starry-run-case-tests 软链指向此文件）。
+# Boot entry for /usr/bin/chenlongos-init (/usr/bin/starry-run-case-tests).
+# Pure ASCII + minimal POSIX ash so busybox never trips on syntax or /dev/console.
 #
-# 相比原厂默认（再套一层 `/root/run.sh &` 子 shell）的精简点：
-# 1. 直接拉起 /root/akars，省去一层 /bin/ash 解析与 fork/exec；
-# 2. 跳过 banner / 独立 pinmux_tool（akars 内部已自带 UART1/UART2 pinmux 路由）
-#    和开机即刻抢占 SD I/O 的 sync-daemon；
-# 3. 通过 LOG_TARGET 一键切换：
-#    - "/dev/console" ：串口分段计时调试模式（串口实时显示 [boot +xxxms]）
-#    - "/run/akars.log"：正式比赛静默串口模式（减少 115200 串口阻塞）
-# 4. 如需在开机后保留串口交互 shell，请保持末尾的 `&` 后台启动；
-#    若仅用于纯比赛（配合精简 init.sh），可改为 `exec`。
+# Modes:
+#   Default (race / safe): ZERO writes to SD card (AKARS_FILE_LOG=off, stdout/stderr -> /dev/null).
+#                          Immune to hard power-off ext4 corruption and saves ~1s/run.
+#   Debug mode:            Enabled when /root/DEBUG_LOG (or /root/akars.debug) exists,
+#                          or AKARS_DEBUG=1 is set in the environment.
+#                          Writes /root/last_run.log + /run/akars.log + delayed /bin/sync.
 
 AKARS_HOME="${AKARS_HOME:-/root}"
 AKARS_MODEL="${AKARS_MODEL:-yolov8n_tennis_v4.cvimodel}"
@@ -18,23 +15,22 @@ AKARS_MOTOR="${AKARS_MOTOR:-/dev/ttyS1}"
 AKARS_ARM="${AKARS_ARM:-/dev/ttyS2}"
 AKARS_CONFIG="${AKARS_CONFIG:-/root/akars.toml}"
 
-# 切换日志目标：计时调试用 /dev/console；正式跑分改 /run/akars.log
-LOG_TARGET="${AKARS_LOG_TARGET:-/dev/console}"
-export AKARS_BUCKET_LOG=1
-export AKARS_FILE_LOG=/root/last_run.log
-
 [ -x "$AKARS_HOME/akars" ] || exit 0
-[ -d /run ] || mkdir -p /run
 cd "$AKARS_HOME" || exit 1
 
-if [ "$LOG_TARGET" = "/dev/console" ] && [ -c /dev/console ]; then
-    "$AKARS_HOME/akars" "$AKARS_MODEL" \
-        --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" --config "$AKARS_CONFIG" \
-        </dev/null >/dev/console 2>&1 &
+if [ "${AKARS_DEBUG:-0}" = "1" ] || [ -f "$AKARS_HOME/DEBUG_LOG" ] || [ -f "$AKARS_HOME/akars.debug" ]; then
+    # Debug mode: write blackbox + stderr logs to SD card with delayed sync.
+    export AKARS_BUCKET_LOG=1
+    export AKARS_FILE_LOG="$AKARS_HOME/last_run.log"
+    [ -d /run ] || mkdir -p /run
+    echo "=== chenlongos-init debug boot ===" > /run/akars.log
+    "$AKARS_HOME/akars" "$AKARS_MODEL" --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" --config "$AKARS_CONFIG" </dev/null >>/run/akars.log 2>&1 &
+    echo $! > /run/akars.pid
+    (sleep 8; /bin/sync; sleep 10; /bin/sync) >/dev/null 2>&1 &
 else
-    "$AKARS_HOME/akars" "$AKARS_MODEL" \
-        --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" --config "$AKARS_CONFIG" \
-        </dev/null >>/run/akars.log 2>&1 &
+    # Default race / safe mode: strictly zero writes to SD card.
+    unset AKARS_BUCKET_LOG
+    export AKARS_FILE_LOG=off
+    "$AKARS_HOME/akars" "$AKARS_MODEL" --motor "$AKARS_MOTOR" --arm "$AKARS_ARM" --config "$AKARS_CONFIG" </dev/null >/dev/null 2>&1 &
 fi
-echo $! >/run/akars.pid
 exit 0

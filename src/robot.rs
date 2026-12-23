@@ -287,8 +287,8 @@ struct ProgressWatch {
 
 /// 丢球/丢桶后的定点扫描状态("转一拍、停一拍"),找球与找桶共用,见 `SCAN_*` 常量。
 ///
-/// 每拍转角与帧率无关,所以"自上次投桶以来净转了几拍"可以当方向记忆:投完球时桶在车
-/// 正后方,找桶时按净转拍数反推桶现在的方位,选转得少的那一侧先扫(`bucket_search_hint`)。
+/// 每拍转角与帧率无关:找球时"发了几拍、朝哪边"交给 [`ReturnMemory`] 累计成车头方向;
+/// 找桶起手也由它按记忆先连续转掉一大段(`skip_turns`),剩下的才逐拍扫。
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct ScanSearch {
     /// 扫描转向:+1 左转 / −1 右转;0 = 还没起扫(由调用方按目标最后出现的一侧定)。
@@ -296,28 +296,31 @@ pub(crate) struct ScanSearch {
     /// 有值 = 正在停稳看画,值是截止时刻;None = 空闲,下一次 `step` 起转。
     dwell_until: Option<Instant>,
     dwell_frames: u8,
-    /// 自上次投桶以来的净转拍数(带符号,左正)。
-    net_steps: i32,
-    /// 投过一次桶之后才为真:只有那时"桶在车正后方"这个起点才成立。
-    anchored: bool,
-    /// 本轮搜索已转拍数(不带符号):满一圈触发挪车。
+    /// 本轮搜索已转的拍数(不带符号;找桶起手的连续转按拍数计入):满一圈触发挪车。
     turn_steps: u16,
+    /// 本轮搜索逐拍发出的转拍数(不含连续转):方向记忆按拍累计车头方向。
+    spins: u16,
     moves: u8,
 }
 
 impl ScanSearch {
-    /// 看到目标了:本轮计数清零,方向与净转拍数留给下一次搜索。
+    /// 看到目标了:本轮计数清零,方向留给下一次搜索。
     pub(crate) fn stop(&mut self) {
         self.dwell_until = None;
         self.dwell_frames = 0;
         self.turn_steps = 0;
+        self.spins = 0;
         self.moves = 0;
     }
 
-    /// 投完球回到追球:车头背着桶,方向记忆从这里重新累计。
-    pub(crate) fn at_bucket(&mut self) {
-        self.net_steps = 0;
-        self.anchored = true;
+    /// 找桶起手先连续转掉了 `steps` 拍:计入本轮拍数,满一圈才挪车。
+    pub(crate) fn skip_turns(&mut self, steps: u16) {
+        self.turn_steps = self.turn_steps.saturating_add(steps);
+    }
+
+    /// 本轮搜索逐拍发出的转拍数(不含连续转)。
+    pub(crate) fn spins(&self) -> u16 {
+        self.spins
     }
 
     /// 起扫/续扫时先停一拍看清眼前,别先转过去。
@@ -357,7 +360,6 @@ impl ScanSearch {
             if now < until || self.dwell_frames < 2 {
                 return;
             }
-            self.net_steps += self.dir;
             self.turn_steps += 1;
             if move_every > 0 && self.turn_steps % move_every == 0 {
                 self.moves = self.moves.saturating_add(1);
@@ -369,6 +371,7 @@ impl ScanSearch {
         }
         // 起转一拍:墙钟脉冲,转完立刻刹住(脉冲长度不能由帧节奏决定)。
         let (l, r) = scan_wheels(left_wheels, self.dir);
+        self.spins = self.spins.saturating_add(1);
         drive_for(motor, l, r, cfg.chassis.scan_spin_ms);
         motor.hard_stop();
         self.look_first(dwell_ms);
@@ -379,41 +382,197 @@ impl ScanSearch {
         self.dwell_until.is_some()
     }
 
-    /// 自上次投桶以来的净转拍数(带符号,左正)。
+    /// 还要停稳多久(毫秒);不在停稳中为 `None`。仅供测试。
     #[cfg(test)]
-    pub(crate) fn net_steps(&self) -> i32 {
-        self.net_steps
+    pub(crate) fn dwell_left_ms(&self) -> Option<u128> {
+        self.dwell_until
+            .map(|until| until.saturating_duration_since(Instant::now()).as_millis())
     }
 }
 
 /// 扫描一拍的两轮指令:`left_wheels` 是左转,右转取相反数。
-fn scan_wheels(left_wheels: (i32, i32), dir: i32) -> (i32, i32) {
+pub(crate) fn scan_wheels(left_wheels: (i32, i32), dir: i32) -> (i32, i32) {
     let sign = if dir >= 0 { 1 } else { -1 };
     (left_wheels.0 * sign, left_wheels.1 * sign)
 }
 
-/// 找桶的起扫方向与预计拍数。投完球时桶在车正后方;此后找球净转了 `net_steps` 拍(左正),
-/// 桶现在就在"半圈 − 净转"的方位上 —— 选转得少的那一侧先扫。没投过桶(开机第一次)
-/// 方位未知,返回 `None` 沿用配置方向。
-pub(crate) fn bucket_search_hint(
-    scan: &ScanSearch,
-    steps_per_turn: i32,
-) -> (Option<config::BucketSearchDirection>, u16) {
-    if !scan.anchored || steps_per_turn < 2 {
-        return (None, 0);
+/// 找桶起手"回到来时的桶"的方案:朝哪一侧转、目标相对车头的方位(度,左正)、预计几拍
+/// 转到、先不停看连续转多少毫秒。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReturnPlan {
+    pub(crate) dir: i32,
+    pub(crate) bearing_deg: i32,
+    pub(crate) expect_steps: u16,
+    pub(crate) jump_ms: u64,
+}
+
+/// "回到来时的桶"的相对位姿记忆(第 15 次修改)。
+///
+/// 以"出发位形"为参照系:投完桶倒退停住时(或开机时)车在原点、车头沿 x 轴,目标(来时的桶 /
+/// 发车点)的位置也记在这个系里。此后不看桶,只累计车自己的运动 —— 找球每扫一拍转
+/// `360/scan_steps_per_turn` 度;看到球时记下车的位姿和球的方位、距离;抓到球时认为车已经
+/// 沿那个方向开到球旁。抓到球那一刻目标相对车头的方位就有了,找桶先朝那边连续转掉一大段。
+/// 车上没有里程计/陀螺仪,每拍转角、球的距离都是估的,所以这套记忆只定方向和大致幅度,
+/// 最后仍靠定点扫描闭环找到桶。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReturnMemory {
+    /// 车在出发系里的位姿:x 前(米)、y 左(米)、psi 车头方向(度,左正)。
+    x: f32,
+    y: f32,
+    psi: f32,
+    /// 目标(来时的桶 / 发车点)在出发系里的位置;`None` = 方位不明,找桶退回普通扫描。
+    target: Option<(f32, f32)>,
+    /// 出发后找球挪过车,或扫了很多拍:里程和每拍转角都只有粗估,掉头幅度收着点。
+    moved: bool,
+    /// 出发以来找球扫的拍数。
+    spins: u16,
+    /// 正在追的球:看到那一刻车的位姿,和球相对车头的方位角(度,左正)、距离(米)。
+    ball: Option<SeenBall>,
+    /// 自上次累计运动以来还没见过球:下一帧看到球就记一笔。
+    awaiting: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SeenBall {
+    x: f32,
+    y: f32,
+    psi: f32,
+    beta: f32,
+    range: f32,
+}
+
+impl Default for ReturnMemory {
+    /// 开机:车在发车点,车头朝前;第一个目标是发车点本身(两个桶分别在发车线两侧)。
+    fn default() -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            psi: 0.0,
+            target: Some((0.0, 0.0)),
+            moved: false,
+            spins: 0,
+            ball: None,
+            awaiting: true,
+        }
     }
-    let n = scan.net_steps.rem_euclid(steps_per_turn);
-    let half = steps_per_turn / 2;
-    if n <= half {
-        (
-            Some(config::BucketSearchDirection::Left),
-            (half - n) as u16,
-        )
+}
+
+impl ReturnMemory {
+    /// 投完桶倒退停住:车在原点、车头背着桶,桶在车尾后 `behind_m` 米。
+    pub(crate) fn at_bucket(&mut self, behind_m: f32) {
+        *self = Self::default();
+        self.target = Some((-behind_m.max(0.0), 0.0));
+    }
+
+    /// 自上次累计运动以来还没见过球(下一帧看到球要记一笔)。
+    fn awaiting_ball(&self) -> bool {
+        self.awaiting
+    }
+
+    /// 找球时挪过车,或扫了很多拍(里程、每拍转角都只有粗估)。
+    fn was_moved(&self) -> bool {
+        self.moved
+    }
+
+    /// 扫描转了一拍(`dir`:+1 左 / −1 右)。
+    fn turned(&mut self, dir: i32, step_deg: f32) {
+        self.psi = wrap_deg(self.psi + dir as f32 * step_deg);
+        self.spins = self.spins.saturating_add(1);
+        self.awaiting = true;
+    }
+
+    /// 找球满一圈挪了一次车:沿车头方向走了 `metres` 米(倒车为负,里程是粗估)。
+    fn travelled(&mut self, metres: f32) {
+        if metres.abs() < 0.02 {
+            return;
+        }
+        let (s, c) = self.psi.to_radians().sin_cos();
+        self.x += metres * c;
+        self.y += metres * s;
+        self.moved = true;
+        self.awaiting = true;
+    }
+
+    /// 看到球:记下此刻车的位姿和球的方位、距离。上一颗没抓到就丢了的话,认为车已经开到了它旁边。
+    fn sees_ball(&mut self, beta_deg: f32, range_m: f32) {
+        self.commit_ball();
+        self.ball = Some(SeenBall {
+            x: self.x,
+            y: self.y,
+            psi: self.psi,
+            beta: beta_deg,
+            range: range_m,
+        });
+        self.awaiting = false;
+    }
+
+    /// 车已开到球旁:沿"车头方向 + 球的方位"走过去,停下时球在车前 `RETURN_BALL_STOP_M` 米。
+    /// 看到它之后车还转过的角度、挪过的位移(丢了它再找球)照算在新位姿上。
+    fn commit_ball(&mut self) {
+        if let Some(b) = self.ball {
+            let heading = wrap_deg(b.psi + b.beta);
+            let (s, c) = heading.to_radians().sin_cos();
+            let d = (b.range - RETURN_BALL_STOP_M).max(0.0);
+            self.x = b.x + d * c + (self.x - b.x);
+            self.y = b.y + d * s + (self.y - b.y);
+            self.psi = wrap_deg(heading + wrap_deg(self.psi - b.psi));
+            self.ball = None;
+        }
+    }
+
+    /// 记忆里车的位姿 (x, y, psi)。仅供测试。
+    #[cfg(test)]
+    fn pose(&self) -> (f32, f32, f32) {
+        (self.x, self.y, self.psi)
+    }
+
+    /// 抓到球了,该找桶。`lead_deg` 是连续转给逐拍扫留的角度:连续转加上刹车余转也不能把桶
+    /// 转出画面,宁可停下再补一两拍 —— 转过头了要绕近一整圈才绕得回来。
+    pub(crate) fn plan(&mut self, step_deg: f32, lead_deg: f32) -> Option<ReturnPlan> {
+        self.commit_ball();
+        let (tx, ty) = self.target?;
+        let (dx, dy) = (tx - self.x, ty - self.y);
+        if dx * dx + dy * dy < 0.01 {
+            return None; // 目标就在脚下,没有方位可言
+        }
+        let bearing = wrap_deg(dy.atan2(dx).to_degrees() - self.psi);
+        let step_deg = step_deg.max(1.0);
+        let uncertain = self.moved || self.spins >= RETURN_UNCERTAIN_SPINS;
+        let (lead, cap_ms) = if uncertain {
+            (
+                lead_deg.max(RETURN_JUMP_LEAD_UNCERTAIN_DEG),
+                RETURN_JUMP_MAX_UNCERTAIN_MS,
+            )
+        } else {
+            (lead_deg, RETURN_JUMP_MAX_MS)
+        };
+        let jump_ms = ((bearing.abs() - lead.clamp(0.0, 120.0)).max(0.0)
+            / RETURN_CONT_DEG_PER_S
+            * 1000.0)
+            .min(cap_ms as f32) as u64;
+        Some(ReturnPlan {
+            dir: if bearing >= 0.0 { 1 } else { -1 },
+            bearing_deg: bearing.round() as i32,
+            expect_steps: (bearing.abs() / step_deg).round() as u16,
+            jump_ms,
+        })
+    }
+}
+
+/// 球相对车头的方位角(度,左正):球心偏离画面中线多少像素 → 偏多少度。
+fn ball_sighting(ball_cx: i32, image_w: i32, range_m: f32) -> (f32, f32) {
+    let focal = RETURN_CAM_FOCAL_PX * image_w as f32 / REFERENCE_FRAME_WIDTH;
+    let beta = -((ball_cx - image_w / 2) as f32).atan2(focal).to_degrees();
+    (beta, range_m)
+}
+
+/// 角度折到 (−180°, 180°]。
+fn wrap_deg(mut deg: f32) -> f32 {
+    deg = (deg + 180.0).rem_euclid(360.0) - 180.0;
+    if deg == -180.0 {
+        180.0
     } else {
-        (
-            Some(config::BucketSearchDirection::Right),
-            (n - half) as u16,
-        )
+        deg
     }
 }
 
@@ -458,8 +617,10 @@ pub(crate) struct RobotState {
     watch: ProgressWatch,
     // 「抓起来 → 追蓝桶 → 放进桶」流程的状态机。
     bucket: bucket::BucketTrack,
-    // 丢球后的定点扫描(含找桶方向记忆)。
+    // 丢球后的定点扫描。
     pub(crate) scan: ScanSearch,
+    // 第15次修改:"回到来时的桶"的相对位姿记忆(找球时累计自己的运动,抓到球时算出桶的方位)。
+    ret: ReturnMemory,
     // 最近一帧被采纳的目标球面积比:近距目标连续性判据的"上一帧"。
     track_area: f32,
     // 连续被判"切到远处小球"的帧数;超过宽限帧数就承认近球真丢了。
@@ -521,6 +682,7 @@ impl Default for RobotState {
             watch: ProgressWatch::default(),
             bucket: bucket::BucketTrack::default(),
             scan: ScanSearch::default(),
+            ret: ReturnMemory::default(),
             track_area: 0.0,
             switch_frames: 0,
             hold_since: None,
@@ -845,14 +1007,34 @@ const TRACK_SWITCH_DROP_FRAC: f32 = 0.25;
 pub(crate) const SCAN_SPIN_MS: u64 = 300;
 pub(crate) const SCAN_DWELL_MS: u64 = 280;
 pub(crate) const SCAN_SPEED: i32 = 32;
-// 转一圈的拍数(300ms 一拍约 40°):找桶的方向记忆按它折算,见 `bucket_search_hint`。
-pub(crate) const SCAN_STEPS_PER_TURN: i32 = 9;
+// 转一圈的拍数。实测(12-19 五次运行 44 次找桶):300ms 一拍约 27°(四分位 22~31°);对正脉冲 220ms 转
+// 17.4°、161ms 转 11.1°,即死区约 57ms、之后约 107°/s,同一量级。方向记忆按它折算每拍转角,
+// 见 `ReturnMemory`;满一圈挪车也按它数。
+pub(crate) const SCAN_STEPS_PER_TURN: i32 = 13;
 // 找球每满一圈没见球挪一次车:第一次倒一下(把车头正下方盲区里的球露出来),之后每次前进一段,
 // 越找不到走得越远(每多一轮 +600ms,封顶 3s)。
 const SCAN_REVERSE_MS: u64 = 500;
 const SCAN_ADVANCE_MS: u64 = 1200;
 const SCAN_ADVANCE_STEP_MS: u64 = 600;
 const SCAN_ADVANCE_MAX_MS: u64 = 3000;
+// 第15次修改:"回到来时的桶"(见 `ReturnMemory`)。投完桶倒退停住时桶在车尾后约这么远(只影响
+// 视差项);按面积估的球距封顶;车停在球前约 0.11m;找球挪车的速度粗估。
+const RETURN_BUCKET_BEHIND_M: f32 = 0.4;
+const RETURN_BALL_STOP_M: f32 = 0.11;
+const RETURN_BALL_MAX_RANGE_M: f32 = 1.5;
+const RETURN_MOVE_SPEED_MPS: f32 = 0.25;
+// 相机焦距(像素):640 宽画面水平视场约 61°。
+const RETURN_CAM_FOCAL_PX: f32 = 540.0;
+// 找桶起手不停看连续转的时长 = (目标方位 − 留的角度) / 转速,封顶。转速取对正脉冲的实测
+// (死区约 57ms,之后约 107~130°/s);留的角度保证连续转加上刹车余转也不会把桶转出画面,
+// 剩下的交给逐拍扫(一拍约 27°,一两拍就到)。宁可少转:转过头要绕近一整圈。
+const RETURN_CONT_DEG_PER_S: f32 = 120.0;
+pub(crate) const RETURN_JUMP_LEAD_DEG: f32 = 40.0;
+const RETURN_JUMP_MAX_MS: u64 = 1200;
+// 找球挪过车、或找球扫了很多拍(里程和每拍转角都只有粗估)时,掉头幅度收着点。
+const RETURN_JUMP_LEAD_UNCERTAIN_DEG: f32 = 70.0;
+const RETURN_JUMP_MAX_UNCERTAIN_MS: u64 = 800;
+const RETURN_UNCERTAIN_SPINS: u16 = 5;
 // 黑匣子日志两次全盘 sync 的最小间隔(ms)。StarryOS 上一次全盘 sync 实测 80~110ms,
 // 状态每变一次就 sync 一次会把控制帧从 55ms 拖到 190ms,调试模式下转向脉冲被拉长 3 倍。
 // `AKARS_LOG_SYNC_MS` 可覆盖(0 = 每条都 sync,旧行为)。
@@ -1024,10 +1206,10 @@ pub fn run_tennis_hunter_with_boot_pulses(
                 robot.miss_count = 0;
                 robot.gate.reset();
                 robot.chase.reset();
-                // 投完球车头背着桶:找桶方向记忆从这里重新累计,下一次找球重新选起扫方向。
+                // 投完桶倒退停住,车头背着桶:方向记忆从这里重新起算(出发系原点 = 现在的车位姿)。
                 robot.scan.stop();
-                robot.scan.at_bucket();
                 robot.scan.dir = 0;
+                robot.ret.at_bucket(RETURN_BUCKET_BEHIND_M);
                 robot.track_area = 0.0;
                 robot.switch_frames = 0;
                 robot.hold_since = None;
@@ -1458,6 +1640,7 @@ fn handle_detections(
             let back = -cfg.chassis.backward_speed.max(20);
             let fwd = cfg.chassis.scan_speed.max(20);
             let per_turn = cfg.chassis.scan_steps_per_turn.max(2) as u16;
+            let (spins_before, moves_before) = (robot.scan.spins(), robot.scan.moves);
             robot.scan.step(motor, now, &cfg, (-s, s), per_turn, |m, n| {
                 let (wheels, ms, what) = if n == 1 {
                     (back, SCAN_REVERSE_MS, "reverse")
@@ -1472,6 +1655,21 @@ fn handle_detections(
                 ));
                 drive_for(m, wheels, wheels, ms);
             });
+            // 方向记忆:这一帧发了一拍,车头方向就变了 360/每圈拍数 度;挪了车按指令时长粗估里程。
+            if robot.scan.spins() != spins_before {
+                robot
+                    .ret
+                    .turned(robot.scan.dir, 360.0 / per_turn as f32);
+            }
+            if robot.scan.moves != moves_before {
+                let ms = if robot.scan.moves == 1 {
+                    -(SCAN_REVERSE_MS as f32)
+                } else {
+                    (SCAN_ADVANCE_MS + SCAN_ADVANCE_STEP_MS * u64::from(robot.scan.moves - 2))
+                        .min(SCAN_ADVANCE_MAX_MS) as f32
+                };
+                robot.ret.travelled(ms / 1000.0 * RETURN_MOVE_SPEED_MPS);
+            }
         }
         return None;
     };
@@ -1483,6 +1681,13 @@ fn handle_detections(
     let area_ratio = ball_area_ratio(best, image_w, image_h);
     robot.track_area = area_ratio;
     let ball_cx = best.bbox.x as i32;
+    // 方向记忆:自上次累计运动以来第一次看到球,记下此刻车的位姿和球的方位、距离。
+    if robot.ret.awaiting_ball() {
+        let range = (cfg.chassis.chase_dist_scale.max(0.01) / area_ratio.max(1e-4).sqrt())
+            .clamp(0.15, RETURN_BALL_MAX_RANGE_M);
+        let (beta, range) = ball_sighting(ball_cx, image_w, range);
+        robot.ret.sees_ball(beta, range);
+    }
 
     // α-β 纵向观测器产出平滑物理距离 z_hat、接近速度 closing_speed 与滤波面积 area_ema。
     let obs = robot.chase.observe(area_ratio, dt, &cfg);
@@ -2545,12 +2750,35 @@ fn finish_grab_with_motor(
         robot.prev_hard_stop = false;
         robot.miss_count = 0;
         robot.steer_phase = SteerPhase::Straight;
-        // 找桶先朝"转得少的那一侧"扫:按投完球以来找球净转的拍数反推桶的方位。
-        let (dir, expect) = bucket_search_hint(
-            &robot.scan,
-            config::get().chassis.scan_steps_per_turn,
-        );
-        robot.bucket.start_and_search_with_hint(motor, None, dir, expect);
+        // 找桶起手"回到来时的桶":按方向记忆算出来时的桶在车头哪一侧、约几拍远,先朝那边不停看
+        // 连续转掉一大段,再停下逐拍扫完剩下的。记忆里没有目标方位就沿用普通扫描。
+        let cfg = config::get();
+        let step_deg = 360.0 / cfg.chassis.scan_steps_per_turn.max(2) as f32;
+        let plan = robot.ret.plan(step_deg, cfg.chassis.return_jump_lead_deg);
+        if let Some(p) = plan {
+            blackbox_log(&format!(
+                "[return] bucket bearing={}deg (expect {} steps) moved={} -> jump {}ms",
+                p.bearing_deg,
+                p.expect_steps,
+                robot.ret.was_moved(),
+                p.jump_ms
+            ));
+        }
+        let (dir, expect, jump) = match plan {
+            Some(p) => (
+                Some(if p.dir >= 0 {
+                    config::BucketSearchDirection::Left
+                } else {
+                    config::BucketSearchDirection::Right
+                }),
+                p.expect_steps,
+                p.jump_ms,
+            ),
+            None => (None, 0, 0),
+        };
+        robot
+            .bucket
+            .start_and_search_with_hint(motor, None, dir, expect, jump);
         return;
     }
     robot.smooth_turn = 0.0;
@@ -2866,16 +3094,17 @@ mod tests {
         AIM_TIMEOUT_MS, AIM_TIGHT_PX, BACKOFF_ESCALATE, BACKOFF_MAX_MS, BACKOFF_SETTLE_MAX_MS,
         BACKOFF_STABLE_FRAMES, CHASE_SPEED_FAR, CHASE_SPEED_MID, CHASE_SPEED_NEAR,
         CORRECT_SETTLE_MS, GATE_LEAD_MAX_SPEED, GRAB_AREA, GRAB_BACKOFF_RETRY_MAX, GRAB_STOP_AREA,
-        NEAR_PULSE_MAX_MS, NEAR_PULSE_MIN_MS, GrabGate, GrabPhase, LANE_BREAK_PX, RobotState,
-        RobotStatus, SPEED_RECENT_TTL_MS, ScanSearch, SteerPhase, TURN_INPLACE_AREA,
-        TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS, TURN_PULSE_SPEED,
-        TURN_PULSE_SPEED_DIFF, TurnStep, track_real_speed,
-        advance_grab, advance_steer_phase, approach_speed, backoff_next, ball_bottom_clipped,
-        blind_turn_plan, blind_turn_sequence, brake_scale, bucket_search_hint, copy_file_synced,
-        fine_aim_step, finish_grab, grab_hold, grab_turn_wheels, is_target_switch,
-        near_pulse_ms, proximity_center_margin, pulse_ms, scan_wheels, scaled_center_margin,
-        scaled_px, servo_step_with_lon, smooth_turn_amplitude, steer_turn, straight_forward,
-        stuck_watch_check, turn_amplitude, turn_forward_bias, FineAim,
+        NEAR_PULSE_MAX_MS, NEAR_PULSE_MIN_MS, RETURN_BALL_STOP_M, RETURN_JUMP_LEAD_DEG,
+        GrabGate, GrabPhase, LANE_BREAK_PX,
+        ReturnMemory, RobotState, RobotStatus, SPEED_RECENT_TTL_MS, ScanSearch, SteerPhase,
+        TURN_INPLACE_AREA, TURN_PULSE_GAIN_MS, TURN_PULSE_MAX_MS, TURN_PULSE_MIN_MS,
+        TURN_PULSE_SPEED, TURN_PULSE_SPEED_DIFF, TurnStep, track_real_speed, advance_grab,
+        advance_steer_phase, approach_speed, backoff_next, ball_bottom_clipped, ball_sighting,
+        blind_turn_plan, blind_turn_sequence, brake_scale, copy_file_synced, fine_aim_step,
+        finish_grab, grab_hold, grab_turn_wheels, is_target_switch, near_pulse_ms,
+        proximity_center_margin, pulse_ms, scan_wheels, scaled_center_margin, scaled_px,
+        servo_step_with_lon, smooth_turn_amplitude, steer_turn, straight_forward,
+        stuck_watch_check, turn_amplitude, turn_forward_bias, wrap_deg, FineAim,
     };
     use crate::arm::{Arm, GrabVerdict};
     use crate::config::{self, GrabTurnDirection};
@@ -4316,45 +4545,177 @@ mod tests {
         assert!(!is_target_switch(0.30, 0.30));
     }
 
-    /// 找桶起扫方向 = 投完球以来净转拍数的反推:选转得少的那一侧。没投过桶 → 沿用配置方向。
+    /// "回到来时的桶":投完桶倒退停住,桶在车尾正后方 0.4m。出发后净左转了(找球扫了 3 拍,球在
+    /// 画面右侧 27°),直线开过去抓到 —— 桶在车后偏左约 155°:接着往左转,预计 6 拍,先连续转
+    /// (155° − 40°) / 120°/s ≈ 0.96s,剩下约一拍半交给逐拍扫。
     #[test]
-    fn bucket_search_hint_picks_the_shorter_side() {
-        let mut scan = ScanSearch::default();
-        assert_eq!(bucket_search_hint(&scan, 9), (None, 0), "开机第一次:桶方位未知");
-        scan.at_bucket();
-        assert_eq!(
-            bucket_search_hint(&scan, 9),
-            (Some(config::BucketSearchDirection::Left), 4),
-            "没转过:桶在正后方,半圈"
+    fn return_memory_points_back_at_the_bucket_after_a_trip() {
+        let step = 360.0 / 13.0;
+        let mut ret = ReturnMemory::default();
+        assert!(ret.awaiting_ball(), "开机后就等着记第一颗球");
+        ret.at_bucket(0.4);
+        for _ in 0..3 {
+            ret.turned(1, step);
+        }
+        assert!(ret.awaiting_ball(), "扫过之后看到球要记一笔");
+        let (beta, range) = ball_sighting(320 + 275, 640, 0.6);
+        assert!((-27.1..-26.9).contains(&beta), "球心偏右 275px ≈ 偏右 27°,实际 {beta}");
+        ret.sees_ball(beta, range);
+        assert!(!ret.awaiting_ball(), "追同一颗球的过程中不重复记");
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert_eq!(plan.dir, 1, "出发以来净左转:桶在左后方,接着往左转");
+        assert!(
+            (152..=158).contains(&plan.bearing_deg),
+            "桶在身后约 155°,实际 {}",
+            plan.bearing_deg
         );
-        scan.net_steps = 2;
-        assert_eq!(
-            bucket_search_hint(&scan, 9),
-            (Some(config::BucketSearchDirection::Left), 2),
-            "左转了 2 拍:桶在左后半圈差 2 拍"
+        assert_eq!(plan.expect_steps, 6, "155° / 27.7° ≈ 5.6 拍");
+        assert!(
+            (940..=975).contains(&plan.jump_ms),
+            "(155° − 40°) / 120°/s ≈ 0.96s,实际 {}ms",
+            plan.jump_ms
         );
-        scan.net_steps = 5;
         assert_eq!(
-            bucket_search_hint(&scan, 9),
-            (Some(config::BucketSearchDirection::Right), 1),
-            "左转了 5 拍:桶在右边 1 拍"
-        );
-        scan.net_steps = -3;
-        assert_eq!(
-            bucket_search_hint(&scan, 9),
-            (Some(config::BucketSearchDirection::Right), 2),
-            "右转了 3 拍:桶在右后方 2 拍"
-        );
-        scan.net_steps = 14;
-        assert_eq!(
-            bucket_search_hint(&scan, 9),
-            (Some(config::BucketSearchDirection::Right), 1),
-            "转过了一圈多:按整圈取余"
+            ret.plan(step, RETURN_JUMP_LEAD_DEG),
+            Some(plan),
+            "重复问(球已结算)结果不变"
         );
     }
 
+    /// 出发后净右转:桶在右后方,接着往右转。桶离车头不到留的角度就不预转。
+    #[test]
+    fn return_memory_follows_the_net_turn_and_skips_tiny_jumps() {
+        let step = 360.0 / 13.0;
+        let mut ret = ReturnMemory::default();
+        ret.at_bucket(0.4);
+        for _ in 0..4 {
+            ret.turned(-1, step);
+        }
+        let (beta, _) = ball_sighting(320 - 197, 640, 0.3);
+        assert!((19.9..20.1).contains(&beta), "球心偏左 197px ≈ 偏左 20°,实际 {beta}");
+        ret.sees_ball(beta, 0.3);
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert_eq!(plan.dir, -1, "出发以来净右转:接着往右转");
+        assert!(
+            (-117..=-112).contains(&plan.bearing_deg),
+            "桶在右后方约 115°,实际 {}",
+            plan.bearing_deg
+        );
+        assert_eq!(plan.expect_steps, 4);
+        assert!(
+            (615..=632).contains(&plan.jump_ms),
+            "(115° − 40°) / 120°/s ≈ 0.62s,实际 {}ms",
+            plan.jump_ms
+        );
+
+        // 掉头方向选错了、桶在转回来的路上:扫了 6 拍之后桶离车头只有 15°,不用预转,直接停着看。
+        let mut ret = ReturnMemory::default();
+        ret.at_bucket(0.4);
+        for _ in 0..6 {
+            ret.turned(1, step);
+        }
+        ret.sees_ball(0.0, 0.15);
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert_eq!(plan.jump_ms, 0, "桶偏左 15°,不到留的 40°:不预转");
+        assert_eq!(plan.dir, 1);
+        assert_eq!(plan.expect_steps, 1);
+    }
+
+    /// 找球时挪过车,或扫了 5 拍以上:里程和每拍转角都只有粗估 —— 连续转多留 30°、封顶 0.8s。
+    /// 挪不到 2cm 不算挪。
+    #[test]
+    fn return_memory_caps_the_jump_when_uncertain() {
+        let step = 360.0 / 13.0;
+        let mut ret = ReturnMemory::default();
+        ret.at_bucket(0.4);
+        ret.travelled(0.01);
+        assert!(!ret.was_moved());
+        ret.travelled(-0.125);
+        assert!(ret.was_moved());
+        let (x, y, _) = ret.pose();
+        assert!((x + 0.125).abs() < 1e-4 && y.abs() < 1e-4, "倒车:沿车头反方向走");
+        ret.turned(1, step);
+        ret.sees_ball(0.0, 0.8);
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert!(plan.expect_steps >= 5, "桶还在身后,实际 {} 拍", plan.expect_steps);
+        assert_eq!(plan.jump_ms, 800, "挪过车:连续转封顶 0.8s");
+
+        // 没挪车,但找球扫了 4 拍:还按正常幅度预转(发车点在正后方 180°)。
+        let mut ret = ReturnMemory::default();
+        for _ in 0..4 {
+            ret.turned(1, step);
+        }
+        ret.sees_ball(0.0, 0.3);
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert!((1160..=1170).contains(&plan.jump_ms), "(180° − 40°) / 120°/s ≈ 1.17s,实际 {}", plan.jump_ms);
+        // 扫了 5 拍:每拍转角误差累计起来了,收着点。
+        ret.turned(1, step);
+        ret.sees_ball(0.0, 0.3);
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert_eq!(plan.jump_ms, 800, "扫了 5 拍:连续转封顶 0.8s");
+    }
+
+    /// 开机第一次:目标是发车点(两个桶分别在发车线两侧)。球在正前方偏右 10°、0.8m,直线开过去
+    /// 抓到 —— 发车点正好在正后方(180°):预计 6~7 拍,连续转 (180° − 40°) / 120°/s ≈ 1.17s。
+    #[test]
+    fn return_memory_from_the_start_point_aims_back_at_it() {
+        let step = 360.0 / 13.0;
+        let mut ret = ReturnMemory::default();
+        let (beta, _) = ball_sighting(320, 640, 0.8);
+        assert_eq!(beta, 0.0, "球在画面正中");
+        ret.sees_ball(-10.0, 0.8);
+        let plan = ret.plan(step, RETURN_JUMP_LEAD_DEG).unwrap();
+        assert_eq!(plan.bearing_deg, 180, "发车点在正后方");
+        assert_eq!(plan.dir, 1);
+        assert!((6..=7).contains(&plan.expect_steps), "180° = 6.5 拍,实际 {}", plan.expect_steps);
+        assert!(
+            (1160..=1170).contains(&plan.jump_ms),
+            "(180° − 40°) / 120°/s ≈ 1.17s,实际 {}ms",
+            plan.jump_ms
+        );
+        let (x, y, psi) = ret.pose();
+        assert!((x - (0.8 - RETURN_BALL_STOP_M) * 10.0_f32.to_radians().cos()).abs() < 1e-4);
+        assert!((y + (0.8 - RETURN_BALL_STOP_M) * 10.0_f32.to_radians().sin()).abs() < 1e-4);
+        assert!((psi + 10.0).abs() < 1e-3, "开到球旁时车头朝着球");
+    }
+
+    /// 一颗球没抓到丢了、找球又看到一颗:认为车已经开到了上一颗旁边,新的一颗从现在的车位姿记起。
+    #[test]
+    fn return_memory_commits_the_previous_ball_on_a_new_sighting() {
+        let mut ret = ReturnMemory::default();
+        ret.sees_ball(0.0, 0.5);
+        ret.turned(1, 90.0);
+        ret.sees_ball(0.0, 0.5);
+        let (x, y, psi) = ret.pose();
+        let d = 0.5 - RETURN_BALL_STOP_M;
+        assert!((x - d).abs() < 1e-4 && y.abs() < 1e-4, "上一颗球旁:{d}m,实际 ({x},{y})");
+        assert!((psi - 90.0).abs() < 1e-3, "看到它之后转的 90° 照算");
+        ret.plan(32.7, RETURN_JUMP_LEAD_DEG).unwrap();
+        let (x, y, psi) = ret.pose();
+        assert!(
+            (x - d).abs() < 1e-4 && (y - d).abs() < 1e-4 && (psi - 90.0).abs() < 1e-3,
+            "抓到第二颗:从上一颗旁沿 90° 方向再走 {d}m,实际 ({x},{y},{psi})"
+        );
+    }
+
+    /// 方位角换算:画面中线为 0,右负左正;640 宽下偏 320px(画面边)≈ 30.6°。
+    #[test]
+    fn ball_sighting_signs_and_wrap() {
+        assert!((ball_sighting(320, 640, 1.0).0).abs() < 1e-4);
+        let (right, range) = ball_sighting(0, 640, 1.0);
+        assert!((right - 30.6).abs() < 0.1, "画面左边缘:偏左 30.6°,实际 {right}");
+        assert_eq!(range, 1.0);
+        assert!((ball_sighting(640, 640, 1.0).0 + 30.6).abs() < 0.1, "画面右边缘:偏右 30.6°");
+        assert_eq!(wrap_deg(190.0), -170.0);
+        assert_eq!(wrap_deg(-190.0), 170.0);
+        assert_eq!(wrap_deg(180.0), 180.0);
+        assert_eq!(wrap_deg(-180.0), 180.0);
+        assert_eq!(wrap_deg(540.0), 180.0);
+    }
+
     /// 定点扫描的节拍:起转一拍 → 至少两帧且满 dwell 时长的停稳 → 计一拍;每满 `move_every`
-    /// 拍挪一次车;看到目标 `stop` 之后清本轮计数,净转拍数(方向记忆)保留。
+    /// 拍挪一次车;看到目标 `stop` 之后清本轮计数。转拍一发出就计入 `spins`(方向记忆在球被
+    /// 看到那一刻就要用,不能等停稳)。
     #[test]
     fn scan_search_alternates_spin_and_dwell_and_counts_steps() {
         let mut cfg = config::Config::default();
@@ -4371,31 +4732,39 @@ mod tests {
         };
         step(&mut scan, &mut motor, &mut moves); // 起转
         assert!(scan.is_in_dwell(), "转完立刻进入停稳");
+        assert_eq!(scan.spins(), 1, "转拍一发出就计,不等停稳");
         step(&mut scan, &mut motor, &mut moves); // 停稳第 1 帧
-        assert_eq!(scan.net_steps(), 0, "停稳不满两帧不计拍");
+        assert_eq!(scan.turn_steps(), 0, "停稳不满两帧不计拍");
         step(&mut scan, &mut motor, &mut moves); // 计第 1 拍并起转
-        assert_eq!((scan.net_steps(), scan.turn_steps()), (1, 1));
+        assert_eq!((scan.spins(), scan.turn_steps()), (2, 1));
         assert!(moves.is_empty(), "第 1 拍:还没到挪车的时候");
         for _ in 0..4 {
             step(&mut scan, &mut motor, &mut moves);
         }
-        assert_eq!((scan.net_steps(), scan.turn_steps()), (3, 3), "每两帧一拍");
+        assert_eq!((scan.spins(), scan.turn_steps()), (3, 3), "每两帧一拍");
         assert_eq!(moves, vec![1], "满 3 拍挪一次车");
         for _ in 0..6 {
             step(&mut scan, &mut motor, &mut moves);
         }
-        assert_eq!((scan.net_steps(), scan.turn_steps()), (6, 6));
+        assert_eq!((scan.spins(), scan.turn_steps()), (5, 6), "挪车那一拍不另发转拍");
         assert_eq!(moves, vec![1, 2], "再满 3 拍再挪一次");
         scan.stop();
         assert_eq!(
-            (scan.net_steps(), scan.turn_steps()),
-            (6, 0),
-            "看到目标:本轮清零,记忆保留"
+            (scan.spins(), scan.turn_steps()),
+            (0, 0),
+            "看到目标:本轮清零"
         );
         assert!(!scan.is_in_dwell());
+        // 找桶起手连续转掉的拍数计入本轮:满一圈才挪车。
+        scan.skip_turns(3);
+        assert_eq!(scan.turn_steps(), 3);
+        scan.skip_turns(2);
+        assert_eq!(scan.turn_steps(), 5);
+        scan.stop();
+        assert_eq!(scan.turn_steps(), 0);
     }
 
-    /// 右转扫描:两轮指令取左转的相反数,净转拍数记负。
+    /// 右转扫描:两轮指令取左转的相反数;转拍照计,方向留给方向记忆。
     #[test]
     fn scan_search_mirrors_wheels_for_right_turns() {
         assert_eq!(scan_wheels((-32, 32), 1), (-32, 32));
@@ -4410,7 +4779,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
             scan.step(&mut motor, Instant::now(), &cfg, (-32, 32), 0, |_, _| {});
         }
-        assert_eq!(scan.net_steps(), -1, "右转一拍:净转拍数为负");
+        assert_eq!((scan.turn_steps(), scan.dir), (1, -1), "右转一拍:计 1 拍,方向为右");
     }
 
     /// 调试模式退出前把逐帧日志拷到 SD:整份拷过去并覆盖旧文件;源不存在时返回错误而不 panic。
