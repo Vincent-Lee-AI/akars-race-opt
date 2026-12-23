@@ -109,13 +109,17 @@ const BUCKET_ALIGN_TOL_PX: i32 = 40;
 //   1. 转速用追球原地转那一档(`[chassis] turn_pulse_speed`,实测"确定能转起来"的最低档),转不动逐发加成;
 //   2. 每发之后等读数连续两帧稳定再量(余转 ~2~6°);
 //   3. 时长按"上一发实际转了多少"(学到的增益)反推,只转剩余偏差的 85%,不过冲。
-/// 增益初值(px/ms):cmd 26 比原来的 cmd 32 慢,先按旧值(1.0)的六成起算,第一发之后就用实测值。
-const BUCKET_ALIGN_GAIN_PX_PER_MS: f32 = 0.6;
+/// 增益初值(px/ms,按"真正在转的时长"计,见 `BUCKET_ALIGN_DEAD_MS`):cmd 26 实测约 107°/s,
+/// 画面中线附近约 9.4px/°,即约 1.0px/ms;先按八折起算,第一发之后就用实测值。
+const BUCKET_ALIGN_GAIN_PX_PER_MS: f32 = 0.8;
 const BUCKET_ALIGN_GAIN_MIN: f32 = 0.2;
-const BUCKET_ALIGN_GAIN_MAX: f32 = 2.5;
+const BUCKET_ALIGN_GAIN_MAX: f32 = 2.0;
 /// 每发只转剩余偏差的这个比例:宁多一发小步,不过冲。
 const BUCKET_ALIGN_AIM_FRAC: f32 = 0.85;
-const BUCKET_ALIGN_MIN_MS: u64 = 50;
+/// 第16次修改:原地转从静止起转有约 57ms 死区(12-19 对正脉冲实测:220ms 转 17.4°、161ms 转 11.1°),
+/// 时长 = 死区 + 剩余偏差 / 增益;不足死区的脉冲(12-20 实测连打 6 发 50ms)只会空转、把时间耗光。
+const BUCKET_ALIGN_DEAD_MS: u64 = 57;
+const BUCKET_ALIGN_MIN_MS: u64 = 80;
 const BUCKET_ALIGN_MAX_MS: u64 = 220;
 /// 脉冲后的静置:最短(等余转),之后还要读数连续两帧稳定;最长兜底。
 const BUCKET_ALIGN_SETTLE_MS: u64 = 300;
@@ -142,6 +146,18 @@ const BUCKET_FAR_LOOK_FRAMES: u8 = 2;
 /// 球、朝向来时的桶,桶远出检出距离时倒一下就进了视野)。
 const BUCKET_SCAN_TURNS_BEFORE_MOVE: u16 = 1;
 const BUCKET_SCAN_REVERSE_MS: u64 = 800;
+
+// ── 第16次修改(12-20 两轮 6 分钟:室内光 / 瓷砖+阳光):该投就投 ──────────────────────
+// 根因:近距颜色门限(面积比 ≥ 0.58 起要 G ≤ 65、B ≤ 55)把贴近的真桶判掉 —— 阳光下实测 G 69~90、
+// B 87~100,而投桶线是 0.65。车贴近到 0.58 就"丢",旧逻辑立刻刹住、数满 10 帧退回搜索;车一停
+// (或转一拍)又看见,再走 3~5 帧又丢:瓷砖+阳光下两趟各循环 17 次(每趟白耗 30 秒以上),室内光也
+// 出现过 3 次。颜色门限见 `near_red`;这里兜底"已经贴到桶前才丢"的情形:本趟逼近中见过面积比 ≥
+// `BUCKET_CLOSE_AREA`,之后再丢不停车、按制动档直走继续贴上去(桶就在跟前,丢多半是太近出画/
+// 颜色门限);盲走这么久还看不到就直接开爪。
+// 时长按墙钟不按帧数:调试模式一帧 130~260ms、比赛模式快得多。实测贴桶段车速约 0.12~0.25m/s,
+// 0.45 → 0.65 还差 4.6cm,700ms 按慢速算也够走过去;还没贴近就丢的仍走旧的"刹住、数满宽限帧重找"。
+const BUCKET_CLOSE_AREA: f32 = 0.45;
+const BUCKET_CLOSE_BLIND_MS: u64 = 700;
 
 /// 调参开关：AKARS_BUCKET_LOG=1 时每帧打印桶状态机的决策（默认关）。
 fn bucket_log() -> bool {
@@ -357,10 +373,9 @@ fn bucket_shape_valid(
 }
 
 /// 基于实车 4 次成功投桶（41 帧远/中/近/手持）标定的连通域纯红二次校验：
-/// - 任意距离真桶均值恒满足：`S ≥ 145`、`R-G ≥ 65`、`R-B ≥ 75`、`G/R ≤ 0.50`、`B/R ≤ 0.42`；
+/// - 任意距离真桶均值恒满足：`S ≥ 145`、`R-G ≥ 65`、`R-B ≥ 75`、`G/R ≤ 0.50`、`B/R ≤ 0.46`；
 /// - 彻底剔除低饱和肤色/粉红反光/浅红杂物（`S=96..135`, `G=77..153`, `R-B≤70`）；
-/// - 近距大面积（`area ≥ 0.58`）额外收紧纯红门限（`R-G ≥ 170, G ≤ 65, B ≤ 55`），
-///   将 Run 1 残余非满屏大面积偏橙红围挡与真实贴桶正红（`R-G=178..225`）彻底分开。
+/// - 近距大面积（`area ≥ 0.58`）再过一道 [`near_red`]：室内纯色正红，或阳光下依然饱和的正红。
 fn bucket_color_valid(
     mean_rgb: (u8, u8, u8),
     mean_hsv: (i32, i32, i32),
@@ -374,16 +389,28 @@ fn bucket_color_valid(
             if mean_s < 145 || (r - g) < 65 || (r - b) < 75 {
                 return false;
             }
-            if g * 100 > r * 50 || b * 100 > r * 42 {
+            if g * 100 > r * 50 || b * 100 > r * 46 {
                 return false;
             }
-            if area_ratio >= 0.58 && ((r - g) < 170 || g > 65 || b > 55) {
+            if area_ratio >= 0.58 && !near_red(r, g, b, mean_s) {
                 return false;
             }
             true
         }
         config::BucketColor::Blue | config::BucketColor::Green => true,
     }
+}
+
+/// 近距大面积（`area ≥ 0.58`）的收紧门限，两条过一条即可：
+/// - 室内贴桶的纯色正红：`R-G ≥ 170`、`G ≤ 65`、`B ≤ 55`（实测 3/3 满屏真投桶 `R-G=178..225`）；
+/// - 第16次修改：阳光下的正红。12-20 瓷砖+阳光下 47 个近距（面积比 0.40~0.58）真桶样本 G 37..90、
+///   B 46..100，G、B 被日光抬高，过不了上一条 —— 而投桶线是 0.65，车一靠近到 0.58 就"丢"，停下又看见。
+///   它仍满足：饱和度 S ≥ 150（实测最低 160）、`R-G ≥ 120`、`R-B ≥ 100`，且 **B ≥ G**（偏品红一侧的正红）。
+///   Run 1 的 7 个围挡误投样本全是 B < G（偏橙一侧）：这一条一个都不放行（它们本来也过不了外形门限）。
+fn near_red(r: i32, g: i32, b: i32, s: i32) -> bool {
+    let pure = (r - g) >= 170 && g <= 65 && b <= 55;
+    let sunlit = (r - g) >= 120 && (r - b) >= 100 && s >= 150 && b >= g;
+    pure || sunlit
 }
 
 /// 统计命中连通域内像素的精确 `(R,G,B)` 均值与圆周 `(H,S,V)` 均值（直接由 `yuv_to_rgb`
@@ -991,6 +1018,10 @@ pub struct BucketTrack {
     lost: i32,
     /// 趋近中连续达到 `area_deposit` 的帧数（配 `deposit_confirm_frames` 防单帧误投）。
     deposit_confirm: i32,
+    /// 第16次修改:本趟逼近中贴到桶前见过的最大面积比(从 `BUCKET_CLOSE_AREA` 起);有值之后丢了不停车重找。
+    close_area: Option<f32>,
+    /// 第16次修改:近距盲走的起始时刻(近距丢失的第一帧记,再看到桶就清)。
+    close_blind_since: Option<Instant>,
     /// 趋近阶段桶中心 `cx` 的平滑 EMA，抑制单帧红桶框抖动引发的左右发飘。
     cx_ema: Option<f32>,
     /// 上一帧下发到左右轮的驱动指令，用于平滑趋近斜坡。
@@ -1016,6 +1047,8 @@ impl Default for BucketTrack {
             confirm: 0,
             lost: 0,
             deposit_confirm: 0,
+            close_area: None,
+            close_blind_since: None,
             cx_ema: None,
             prev_drive: (0, 0),
             scan: crate::robot::ScanSearch::default(),
@@ -1045,6 +1078,8 @@ impl BucketTrack {
         self.confirm = 0;
         self.lost = 0;
         self.deposit_confirm = 0;
+        self.close_area = None;
+        self.close_blind_since = None;
         self.cx_ema = None;
         self.prev_drive = (0, 0);
         self.expect_steps = expect_steps;
@@ -1144,6 +1179,16 @@ impl BucketTrack {
         self.lost
     }
 
+    #[cfg(test)]
+    pub fn close_seen(&self) -> bool {
+        self.close_area.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn last_drive(&self) -> (i32, i32) {
+        self.prev_drive
+    }
+
     /// 趋近途中桶心还偏离中线:停住,用原地转脉冲把它对到中线,再继续直线趋近(见 `BUCKET_ALIGN_*`)。
     /// 返回 `true` = 这一帧在对正/静置,只刹车,调用方不要再发趋近指令。
     ///
@@ -1206,11 +1251,12 @@ impl BucketTrack {
             return false;
         }
         // 上一发的效果:朝中线走了多少像素。走了 → 用实测增益(和旧值各半,抗单发抖动);
-        // 没走/走反了 → 静摩擦没破,转速加一档,增益不动。
+        // 没走/走反了 → 静摩擦没破,转速加一档,增益不动。增益按扣掉死区后"真正在转"的时长算。
         if let Some((off0, ms)) = self.align.last {
             let progress = (off0 - off) * off0.signum();
-            if progress >= BUCKET_ALIGN_STALL_PX {
-                let measured = (progress as f32 / ms.max(1) as f32)
+            let turning_ms = ms.saturating_sub(BUCKET_ALIGN_DEAD_MS);
+            if progress >= BUCKET_ALIGN_STALL_PX && turning_ms > 0 {
+                let measured = (progress as f32 / turning_ms as f32)
                     .clamp(BUCKET_ALIGN_GAIN_MIN, BUCKET_ALIGN_GAIN_MAX);
                 self.align.gain = if self.align.gain > 0.0 {
                     0.5 * (self.align.gain + measured)
@@ -1228,7 +1274,9 @@ impl BucketTrack {
         } else {
             BUCKET_ALIGN_GAIN_PX_PER_MS
         };
-        let ms = ((off.unsigned_abs() as f32 * BUCKET_ALIGN_AIM_FRAC / gain) as u64)
+        // 时长 = 死区 + 剩余偏差 / 增益;下限高于死区,保证每一发都真的在转。
+        let ms = ((BUCKET_ALIGN_DEAD_MS as f32
+            + off.unsigned_abs() as f32 * BUCKET_ALIGN_AIM_FRAC / gain) as u64)
             .clamp(BUCKET_ALIGN_MIN_MS, BUCKET_ALIGN_MAX_MS);
         let speed = (chassis.turn_pulse_speed.max(20) + self.align.boost).min(BUCKET_ALIGN_SPEED_MAX);
         // 偏差为正 = 桶在右边 → 右转(左轮正、右轮负),与趋近的比例差速同号。
@@ -1565,6 +1613,53 @@ impl BucketTrack {
                         self.align.until = None;
                         self.align.stable = 0;
                         self.align.prev_off = None;
+                        // 第16次修改:已经贴到桶前才丢的,不停车重找 —— 桶就在跟前,丢多半是太近出画。
+                        // 按制动档直走继续贴;盲走够了还看不到就直接开爪(该投就投)。
+                        if self.close_area.is_some() {
+                            let since = match self.close_blind_since {
+                                Some(t) => t,
+                                None => {
+                                    self.close_blind_since = Some(now);
+                                    crate::robot::blackbox_log(&format!(
+                                        "[bucket] lost at close range (area {:.2}) -> keep closing blind {}ms",
+                                        self.close_area.unwrap_or(0.0),
+                                        BUCKET_CLOSE_BLIND_MS
+                                    ));
+                                    now
+                                }
+                            };
+                            if now.duration_since(since) < Duration::from_millis(BUCKET_CLOSE_BLIND_MS) {
+                                let (l, rr) = bucket_approach_command(
+                                    cfg.area_brake.max(BUCKET_CLOSE_AREA),
+                                    width / 2,
+                                    width / 2,
+                                    turn_polarity(),
+                                );
+                                self.prev_drive = (l, rr);
+                                motor.drive(l, rr);
+                                if bucket_log() {
+                                    eprintln!(
+                                        "[bucket] approach: blind {}ms, L={} R={}",
+                                        now.duration_since(since).as_millis(),
+                                        l,
+                                        rr
+                                    );
+                                }
+                            } else {
+                                self.phase = BucketPhase::Braking {
+                                    until: now + Duration::from_millis(cfg.brake_ms),
+                                };
+                                self.prev_drive = (0, 0);
+                                motor.hard_stop();
+                                crate::robot::blackbox_log(&format!(
+                                    "[bucket] blind deposit: lost {} frames in {}ms at close range -> brake {}ms",
+                                    self.lost,
+                                    now.duration_since(since).as_millis(),
+                                    cfg.brake_ms
+                                ));
+                            }
+                            return BucketOutcome::Busy;
+                        }
                         self.prev_drive = (0, 0);
                         // 丢失期间一律刹稳等桶重现:既不盲冲,也不盲转 —— 转到哪儿由扫描拍决定。
                         motor.hard_stop();
@@ -1588,6 +1683,11 @@ impl BucketTrack {
                     }
                     Some(r) => {
                         self.lost = 0;
+                        // 贴到桶前了:之后再丢也不回头重找(见 `BUCKET_CLOSE_AREA`);盲走计时清零。
+                        self.close_blind_since = None;
+                        if r.area_ratio >= BUCKET_CLOSE_AREA {
+                            self.close_area = Some(self.close_area.map_or(r.area_ratio, |a| a.max(r.area_ratio)));
+                        }
                         let cx_smooth = match self.cx_ema {
                             Some(prev) => {
                                 let next = prev + 0.50 * (r.cx as f32 - prev);
@@ -1841,6 +1941,11 @@ mod tests {
             ("Run3 中距偏暖", (229, 58, 50), 0.254),
             ("Run3 投桶3 近距", (239, 61, 49), 0.670),
             ("Run3 投桶4 满屏", (220, 29, 22), 0.998),
+            // 第16次修改:12-20 瓷砖+阳光下实测真桶均值(那一轮检出面积比最高 0.57,近距两帧按同批
+            // 0.30~0.57 的颜色外推):G、B 被日光抬高,过不了室内纯色门限,但仍是饱和的正红。
+            ("12-20 阳光下近距", (230, 75, 88), 0.620),
+            ("12-20 阳光下贴桶", (239, 85, 93), 0.950),
+            ("12-20 阳光下暗面", (215, 69, 87), 0.700),
         ] {
             let (h, s, v) = rgb2hsv(rgb.0, rgb.1, rgb.2);
             assert!(
@@ -1860,6 +1965,8 @@ mod tests {
             ("Run1 满屏误投4", (241, 77, 76), 0.780),
             ("Run1 满屏误投5", (198, 91, 70), 0.638),
             ("Run1 满屏误投6", (215, 63, 51), 0.787),
+            ("围挡在阳光下变亮(B 仍不高于 G)", (250, 95, 92), 0.780),
+            ("粉红反光 B>G 但饱和度不够", (235, 110, 118), 0.700),
             ("Run1 粉红背景墙", (176, 94, 101), 0.008),
             ("Run2 肤色/木地板", (169, 108, 92), 0.030),
             ("Run2 粉白高光", (253, 153, 158), 0.030),
@@ -2603,6 +2710,65 @@ mod tests {
         assert_eq!(rig2.track.lost_count(), 0);
     }
 
+    /// 第16次修改:已经贴到桶前(面积比 ≥ `BUCKET_CLOSE_AREA`)才丢的,不停车重找 —— 按制动档直走
+    /// 继续贴,盲走满 `BUCKET_CLOSE_BLIND_MS`(墙钟,与帧率无关)还看不到就直接开爪;盲走途中又看到
+    /// 照常逼近、计时重来;还没贴近就丢的仍是旧行为(见上一个测试)。
+    #[test]
+    fn close_range_loss_keeps_closing_and_then_deposits() {
+        let mut rig = Rig::new();
+        let now = Instant::now();
+        rig.track.start();
+        // 桶占画面一半(半宽、满高 → 面积比 0.50):还没到投桶线 0.65。
+        let close = synthetic(640, 480, PlanarFormat::I420, &[(160, 0, 320, 480)]);
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            rig.step(&close, now);
+        }
+        assert_eq!(rig.track.phase(), BucketPhase::Approaching);
+        assert!(!rig.track.close_seen(), "还在确认期,不算贴近");
+        rig.step(&close, now);
+        assert!(rig.track.close_seen(), "逼近中看到面积比 0.50:已经贴到桶前");
+
+        // 丢了:不刹停、不退回搜索,直走继续贴(帧间隔按调试模式的 100ms 喂)。盲走从第一帧丢失起算。
+        let at = |ms: u64| now + Duration::from_millis(ms);
+        let mut t = 0u64;
+        while t + 100 < 100 + BUCKET_CLOSE_BLIND_MS {
+            t += 100;
+            rig.step(&no_bucket_frame(), at(t));
+            assert_eq!(rig.track.phase(), BucketPhase::Approaching, "{t}ms:丢了不重找");
+            let (l, r) = rig.track.last_drive();
+            assert!(l > 0 && l == r, "{t}ms:盲走应当是直走,实得 L={l} R={r}");
+        }
+        assert_eq!(t, 700, "盲走满 700ms 的前一帧(起算后 600ms)还在走");
+        // 盲走时间到了还看不到:刹住、开爪。
+        rig.step(&no_bucket_frame(), at(100 + BUCKET_CLOSE_BLIND_MS));
+        assert!(
+            matches!(rig.track.phase(), BucketPhase::Braking { .. }),
+            "盲走够了直接投,实得 {:?}",
+            rig.track.phase()
+        );
+        assert_eq!(rig.track.last_drive(), (0, 0));
+
+        // 盲走途中又看到:清丢失计数、计时重来,照常逼近。
+        let mut again = Rig::new();
+        again.track.start();
+        for _ in 0..BUCKET_CONFIRM_CNT {
+            again.step(&close, now);
+        }
+        again.step(&close, now);
+        again.step(&no_bucket_frame(), at(600));
+        assert_eq!(again.track.lost_count(), 1);
+        again.step(&close, at(650));
+        assert_eq!(again.track.lost_count(), 0);
+        assert_eq!(again.track.phase(), BucketPhase::Approaching);
+        // 又丢:刚才那 600ms 不算,重新盲走满 700ms 才投。
+        again.step(&no_bucket_frame(), at(700));
+        assert_eq!(again.track.phase(), BucketPhase::Approaching);
+        again.step(&no_bucket_frame(), at(700 + BUCKET_CLOSE_BLIND_MS - 1));
+        assert_eq!(again.track.phase(), BucketPhase::Approaching, "差 1ms 都不该投");
+        again.step(&no_bucket_frame(), at(700 + BUCKET_CLOSE_BLIND_MS));
+        assert!(matches!(again.track.phase(), BucketPhase::Braking { .. }));
+    }
+
     #[test]
     fn deposit_sequence_advances_on_timestamps() {
         let mut rig = Rig::new();
@@ -2952,7 +3118,7 @@ mod tests {
         let area = 0.21;
         let settle = Duration::from_millis(BUCKET_ALIGN_SETTLE_MS + 40);
 
-        // 第一发:偏 200px,按初值增益 0.6px/ms → 200×0.85/0.6 = 283 → 夹到上限 220ms,不加成。
+        // 第一发:偏 200px,按初值增益 0.8px/ms → 57ms 死区 + 200×0.85/0.8 = 270 → 夹到上限 220ms,不加成。
         let mut track = BucketTrack::default();
         assert!(track
             .align_offcenter(&mut motor, Instant::now(), -200, area, &chassis));
@@ -2969,14 +3135,23 @@ mod tests {
         assert_eq!(track.align.pivots, 1, "偏差一帧变了 40px:车还在余转,不发下一发");
         assert!(track.align_offcenter(&mut motor, still, -60, area, &chassis));
         assert_eq!(track.align.pivots, 1, "才稳定一帧");
-        // 上一发转了 140px/220ms = 0.64px/ms(和初值各半 → 0.62):第二发 = 60×0.85/0.62 ≈ 82ms。
+        // 第16次修改:增益按扣掉死区后真正在转的时长算 —— 上一发转了 140px / (220−57)ms = 0.86px/ms
+        // (和初值 0.8 各半 → 0.83):第二发 = 57ms 死区 + 60×0.85/0.83 ≈ 118ms。
         assert!(track.align_offcenter(&mut motor, still, -60, area, &chassis));
         assert_eq!(track.align.pivots, 2);
         let (_, second_ms) = track.align.last.unwrap();
         assert!(
-            (70..=100).contains(&second_ms),
-            "按实测增益反推,约 82ms,实际 {second_ms}"
+            (112..=126).contains(&second_ms),
+            "按实测增益反推,约 118ms,实际 {second_ms}"
         );
+
+        // 学到的增益偏大时(偏差 50px、增益 2.0 → 57 + 21ms)也要夹到下限 80ms —— 50ms 的脉冲破不了
+        // 静摩擦,12-20 实测连打 6 发都在空转。
+        let mut tiny = BucketTrack::default();
+        tiny.align.gain = 2.0;
+        assert!(tiny.align_offcenter(&mut motor, Instant::now(), 50, area, &chassis));
+        assert_eq!(tiny.align.last, Some((50, BUCKET_ALIGN_MIN_MS)));
+        assert!(BUCKET_ALIGN_MIN_MS > BUCKET_ALIGN_DEAD_MS);
 
         // 转不动(停稳后偏差几乎没变)的分支:转速加一档。
         let mut stuck = BucketTrack::default();
